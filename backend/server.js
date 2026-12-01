@@ -1,16 +1,22 @@
+const path = require('path');
+
+// Variables de entorno (.env en la raíz del proyecto): correo Gmail SMTP, CAPTCHA, URL pública
+require('dotenv').config({ path: path.resolve(__dirname, '..', '.env'), quiet: true });
+
 const express = require('express');
 const sqlite3 = require('sqlite3').verbose();
 const cors = require('cors');
-const path = require('path');
 const fs = require('fs');
 const multer = require('multer');
 const crypto = require('crypto');
+const nodemailer = require('nodemailer');
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 app.use(cors());
 app.use(express.json());
+app.use(medidasSeguridadBasicas);
 
 // Servir el frontend desde la raíz del proyecto
 const frontendPath = path.resolve(__dirname, '..');
@@ -103,6 +109,8 @@ const db = new sqlite3.Database(dbPath, (err) => {
         'Conectado a SQLite.'
     );
     db.serialize(() => {
+        // Integridad referencial: SQLite no la aplica a menos que se active en cada conexión
+        db.run('PRAGMA foreign_keys = ON');
         inicializarTablas();
         recalcularDisponibilidadTodosProductos(
             error => {
@@ -316,16 +324,26 @@ function inicializarTablas() {
     db.get(`SELECT * FROM usuarios WHERE correo = ?`, ['admin@casabarro.com'], (err, row) => {
         if (err) return console.error('Error verificando admin inicial:', err.message);
         if (!row) {
-            db.run(
-                `INSERT INTO usuarios (nombre, correo, password, rol, telefono) VALUES (?, ?, ?, ?, ?)`,
-                ['Administrador Maestro', 'admin@casabarro.com', 'admin123', 'admin', '4491234567'],
-                (errInsert) => { if (!errInsert) console.log('Cuenta de Admin inicial creada automáticamente.'); }
-            );
+            hashearPasswordTienda(process.env.ADMIN_PASSWORD || 'admin123').then(hashInicial => {
+                db.run(
+                    `INSERT INTO usuarios (nombre, correo, password, rol, telefono) VALUES (?, ?, ?, ?, ?)`,
+                    ['Administrador Maestro', 'admin@casabarro.com', hashInicial, 'admin', '4491234567'],
+                    (errInsert) => {
+                        if (!errInsert) {
+                            console.log('Cuenta de Admin inicial creada automáticamente.');
+                            if (!process.env.ADMIN_PASSWORD) console.warn('Seguridad: cambia la contraseña inicial del administrador (o define ADMIN_PASSWORD).');
+                        }
+                    }
+                );
+            });
         }
     });
 
     // Etapa 4: esquema de negocio electrónico (carrito, pagos, promociones, etc.)
-    migrarEtapa4(db);
+    migrarEtapa4(db)
+        .then(() => inicializarSeguridadTienda())
+        .then(() => aplicarMigracionesSQL())
+        .then(() => verificarConexionCorreo());
 }
 
 // ============================================================
@@ -603,6 +621,46 @@ async function migrarEtapa4(db) {
             );
         }
 
+        // Reglas de uso de cupones: días de la semana y límites por cliente
+        const reglasNuevas = await agregarColumnaEtapa4(h, 'promociones', 'dias_semana', 'TEXT');
+        await agregarColumnaEtapa4(h, 'promociones', 'limite_por_cliente', 'INTEGER');
+        await agregarColumnaEtapa4(h, 'promociones', 'limite_periodo', 'TEXT');
+        await agregarColumnaEtapa4(h, 'promociones', 'limite_en_periodo', 'INTEGER');
+
+        await h.run(`
+            CREATE TABLE IF NOT EXISTS promocion_usos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                promocion_id INTEGER NOT NULL,
+                cliente_id INTEGER NOT NULL,
+                pedido_id INTEGER NOT NULL UNIQUE,
+                usado_en INTEGER NOT NULL,
+                FOREIGN KEY (promocion_id) REFERENCES promociones(id),
+                FOREIGN KEY (cliente_id) REFERENCES clientes(id),
+                FOREIGN KEY (pedido_id) REFERENCES ordenes_empresariales(id)
+            )
+        `);
+        await h.run('CREATE INDEX IF NOT EXISTS ix_promocion_usos_cliente ON promocion_usos (promocion_id, cliente_id, usado_en)');
+
+        // Solo la primera vez (al crearse las columnas): se configuran los 3 cupones iniciales
+        // sin pisar cambios que el administrador haga después.
+        if (reglasNuevas) {
+            await h.run(
+                `UPDATE promociones SET descripcion = ?, dias_semana = '1,2,3,4', limite_periodo = 'semana', limite_en_periodo = 1
+                 WHERE codigo = 'MAÑANAS15'`,
+                ['Lunes a jueves: 10% de descuento en tu pedido. Una vez por semana.']
+            );
+            await h.run(
+                `UPDATE promociones SET descripcion = ?, dias_semana = '5', limite_periodo = 'semana', limite_en_periodo = 1
+                 WHERE codigo = 'VIERNES20'`,
+                ['Solo los viernes: 20% de descuento para comenzar bien el fin de semana. Una vez por viernes.']
+            );
+            await h.run(
+                `UPDATE promociones SET descripcion = ?, solo_registrados = 1, limite_por_cliente = 1
+                 WHERE codigo = 'SOYCLIENTE15'`,
+                ['15% de descuento de bienvenida para usuarios registrados. Un solo uso por cliente.']
+            );
+        }
+
         // Enlazar clientes existentes con su usuario (por correo)
         await h.run(`
             UPDATE clientes
@@ -657,11 +715,16 @@ function registrarActividad(usuarioId, accion, modulo, descripcion, entidad = nu
     });
 }
 
-const ROLES_INTERNOS = ['admin', 'vendedor', 'logistica'];
+// Todo el personal interno (puede entrar al panel de administración)
+const ROLES_INTERNOS = ['admin', 'vendedor', 'logistica', 'soporte'];
+
+// Personal con acceso a operación, inventario y finanzas (Soporte queda fuera)
+const ROLES_OPERATIVOS = ['admin', 'vendedor', 'logistica'];
 
 const PERMISOS_POR_ROL = {
     admin: {
         etiqueta: 'Administrador',
+        atencion: { ver: true, responder: true },
         crm: { ver: true, gestionar: true },
         scm: { ver: true, gestionar: true },
         erp: {
@@ -682,6 +745,7 @@ const PERMISOS_POR_ROL = {
     },
     vendedor: {
         etiqueta: 'Ventas',
+        atencion: { ver: true, responder: true },
         crm: { ver: true, gestionar: true },
         scm: { ver: false, gestionar: false },
         erp: {
@@ -702,6 +766,7 @@ const PERMISOS_POR_ROL = {
     },
     logistica: {
         etiqueta: 'Logística',
+        atencion: { ver: false, responder: false },
         crm: { ver: false, gestionar: false },
         scm: { ver: true, gestionar: true },
         erp: {
@@ -719,16 +784,38 @@ const PERMISOS_POR_ROL = {
             configuracion: true,
             roles: false
         }
+    },
+    // Soporte: solo atiende tickets de clientes. Sin finanzas, inventario,
+    // órdenes, CRM comercial ni configuraciones críticas del sistema.
+    soporte: {
+        etiqueta: 'Soporte',
+        atencion: { ver: true, responder: true },
+        crm: { ver: false, gestionar: false },
+        scm: { ver: false, gestionar: false },
+        erp: {
+            ver: false,
+            crear_orden: false,
+            cancelar_orden: false,
+            procesar_orden: false,
+            entregar_orden: false,
+            configurar_nivel: false
+        },
+        administracion: {
+            personal: false,
+            reportes: false,
+            actividad: true,
+            configuracion: true,
+            roles: false
+        }
     }
 };
-
-const sesionesCasaBarro = new Map();
 
 const esRolInterno = (rol) => ROLES_INTERNOS.includes(rol);
 
 function permisosRolSistema(rol) {
     return PERMISOS_POR_ROL[rol] || {
         etiqueta: 'Cliente',
+        atencion: { ver: false, responder: false },
         crm: { ver: false, gestionar: false },
         scm: { ver: false, gestionar: false },
         erp: {
@@ -749,46 +836,677 @@ function permisosRolSistema(rol) {
     };
 }
 
-function crearSesionCasaBarro(usuario) {
-    const token = crypto.randomUUID();
-    sesionesCasaBarro.set(token, {
-        usuario_id: Number(usuario.id),
-        creada_en: Date.now()
+// ============================================================
+// SEGURIDAD · DÍA 6
+// Contraseñas cifradas (scrypt), sesiones persistentes con caducidad,
+// cookie HttpOnly, límite de intentos y cabeceras básicas.
+// ============================================================
+const NOMBRE_COOKIE_SESION = 'casabarro_sid';
+const DURACION_SESION_MS = 12 * 60 * 60 * 1000;            // 12 h de inactividad
+const DURACION_MAXIMA_SESION_MS = 7 * 24 * 60 * 60 * 1000; // 7 días como tope absoluto
+const MAX_SESIONES_POR_USUARIO = 10;
+const PARAMETROS_SCRYPT = { N: 16384, r: 8, p: 1 };
+const LIMITE_LOGIN_CORREO = { max: 5, ventana: 15 * 60 * 1000 };
+const LIMITE_LOGIN_IP = { max: 30, ventana: 15 * 60 * 1000 };
+const LIMITE_REGISTRO_IP = { max: 30, ventana: 60 * 60 * 1000 };
+const LIMITE_CAMBIO_PASSWORD = { max: 5, ventana: 15 * 60 * 1000 };
+const LIMITE_RECUPERAR_IP = { max: 10, ventana: 60 * 60 * 1000 };
+const LIMITE_RECUPERAR_CORREO = { max: 3, ventana: 60 * 60 * 1000 };
+const LIMITE_RESTABLECER_IP = { max: 20, ventana: 60 * 60 * 1000 };
+const REGEX_CORREO_SEGURIDAD = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+// ---------- contraseñas ----------
+function derivarScryptSeguridad(password, salt, parametros) {
+    return new Promise((resolve, reject) => {
+        crypto.scrypt(
+            String(password), salt, 64,
+            { N: parametros.N, r: parametros.r, p: parametros.p, maxmem: 64 * 1024 * 1024 },
+            (error, clave) => (error ? reject(error) : resolve(clave))
+        );
     });
-    return token;
+}
+
+async function hashearPasswordTienda(password) {
+    const salt = crypto.randomBytes(16);
+    const clave = await derivarScryptSeguridad(password, salt, PARAMETROS_SCRYPT);
+
+    return `scrypt$${PARAMETROS_SCRYPT.N}$${PARAMETROS_SCRYPT.r}$${PARAMETROS_SCRYPT.p}$${salt.toString('base64')}$${clave.toString('base64')}`;
+}
+
+function esHashPasswordTienda(valor) {
+    return typeof valor === 'string' && valor.startsWith('scrypt$') && valor.split('$').length === 6;
+}
+
+let hashFalsoPromesaSeguridad = null;
+
+// Devuelve { valido, legado }. Si el usuario no existe igual gasta el mismo tiempo
+// para que no se pueda adivinar qué correos están registrados.
+async function verificarPasswordTienda(password, almacenado) {
+    if (!almacenado) {
+        if (!hashFalsoPromesaSeguridad) {
+            hashFalsoPromesaSeguridad = hashearPasswordTienda(`sin-usuario-${crypto.randomBytes(8).toString('hex')}`);
+        }
+        await verificarPasswordTienda(password, await hashFalsoPromesaSeguridad);
+        return { valido: false, legado: false };
+    }
+
+    if (esHashPasswordTienda(almacenado)) {
+        const [, N, r, p, saltBase64, hashBase64] = almacenado.split('$');
+        const esperado = Buffer.from(hashBase64, 'base64');
+        const derivada = await derivarScryptSeguridad(
+            password, Buffer.from(saltBase64, 'base64'),
+            { N: Number(N), r: Number(r), p: Number(p) }
+        );
+
+        return { valido: derivada.length === esperado.length && crypto.timingSafeEqual(derivada, esperado), legado: false };
+    }
+
+    // Contraseña heredada en texto plano (se cifra en el siguiente inicio de sesión)
+    const a = Buffer.from(String(almacenado));
+    const b = Buffer.from(String(password));
+
+    return { valido: a.length === b.length && crypto.timingSafeEqual(a, b), legado: true };
+}
+
+function validarPasswordTienda(password, { correo = null } = {}) {
+    const valor = String(password ?? '');
+
+    if (valor.length < 8) throw errorTienda(400, 'La contraseña debe tener al menos 8 caracteres.');
+    if (valor.length > 128) throw errorTienda(400, 'La contraseña no puede superar 128 caracteres.');
+    if (!/[A-Za-z]/.test(valor) || !/\d/.test(valor)) {
+        throw errorTienda(400, 'La contraseña debe incluir letras y números.');
+    }
+    if (correo && valor.toLowerCase() === String(correo).toLowerCase()) {
+        throw errorTienda(400, 'La contraseña no puede ser igual a tu correo.');
+    }
+
+    return valor;
+}
+
+function validarCorreoSeguridad(valor) {
+    const correo = String(valor ?? '').trim().toLowerCase();
+
+    if (!REGEX_CORREO_SEGURIDAD.test(correo) || correo.length > 120) {
+        throw errorTienda(400, 'Escribe un correo electrónico válido.');
+    }
+
+    return correo;
+}
+
+function validarNombreSeguridad(valor) {
+    const nombre = String(valor ?? '').trim();
+
+    if (nombre.length < 3 || nombre.length > 80) {
+        throw errorTienda(400, 'El nombre debe tener entre 3 y 80 caracteres.');
+    }
+    if (/[<>]/.test(nombre)) {
+        throw errorTienda(400, 'El nombre contiene caracteres no permitidos.');
+    }
+
+    return nombre;
+}
+
+// ---------- límite de intentos (en memoria) ----------
+const intentosSeguridad = new Map();
+
+function ipSolicitudSeguridad(req) {
+    return req.ip || (req.socket && req.socket.remoteAddress) || 'local';
+}
+
+function segundosBloqueoSeguridad(clave, { max, ventana }) {
+    const registro = intentosSeguridad.get(clave);
+    if (!registro) return 0;
+
+    if (Date.now() - registro.desde > ventana) {
+        intentosSeguridad.delete(clave);
+        return 0;
+    }
+
+    return registro.total >= max ? Math.ceil((registro.desde + ventana - Date.now()) / 1000) : 0;
+}
+
+function registrarIntentoSeguridad(clave, { ventana }) {
+    const ahora = Date.now();
+    const registro = intentosSeguridad.get(clave);
+
+    if (!registro || ahora - registro.desde > ventana) {
+        intentosSeguridad.set(clave, { total: 1, desde: ahora });
+    } else {
+        registro.total += 1;
+    }
+}
+
+function limpiarIntentosSeguridad(clave) {
+    intentosSeguridad.delete(clave);
+}
+
+function exigirSinBloqueoSeguridad(res, clave, limite, mensaje) {
+    const espera = segundosBloqueoSeguridad(clave, limite);
+
+    if (espera > 0) {
+        res.setHeader('Retry-After', String(espera));
+        throw errorTienda(429, `${mensaje} Intenta de nuevo en ${Math.ceil(espera / 60)} minuto(s).`);
+    }
+}
+
+// ---------- sesiones ----------
+function hashTokenSeguridad(token) {
+    return crypto.createHash('sha256').update(String(token)).digest('hex');
+}
+
+function leerCookieSeguridad(req, nombre) {
+    const cabecera = String(req.headers.cookie || '');
+
+    for (const parte of cabecera.split(';')) {
+        const indice = parte.indexOf('=');
+        if (indice > 0 && parte.slice(0, indice).trim() === nombre) {
+            try { return decodeURIComponent(parte.slice(indice + 1).trim()); } catch (error) { return null; }
+        }
+    }
+
+    return null;
+}
+
+// 'bearer' si viene en Authorization, 'cookie' si solo hay cookie, null si no hay nada
+function origenTokenSesion(req) {
+    if (String(req.headers.authorization || '').startsWith('Bearer ')) return 'bearer';
+    if (leerCookieSeguridad(req, NOMBRE_COOKIE_SESION)) return 'cookie';
+    return null;
 }
 
 function tokenDesdeRequest(req) {
     const autorizacion = String(req.headers.authorization || '');
+
     if (autorizacion.startsWith('Bearer ')) {
-        return autorizacion.slice(7).trim();
+        return autorizacion.slice(7).trim() || null;
     }
-    return null;
+
+    return leerCookieSeguridad(req, NOMBRE_COOKIE_SESION);
 }
 
-function obtenerUsuarioSesion(req) {
-    return new Promise((resolve, reject) => {
-        const token = tokenDesdeRequest(req);
-        if (!token || !sesionesCasaBarro.has(token)) {
-            return resolve(null);
-        }
+function establecerCookieSesionSeguridad(req, res, token) {
+    const segura = req.secure || String(req.headers['x-forwarded-proto'] || '').includes('https');
+    const partes = [
+        `${NOMBRE_COOKIE_SESION}=${encodeURIComponent(token)}`,
+        'HttpOnly', 'SameSite=Lax', 'Path=/',
+        `Max-Age=${Math.floor(DURACION_MAXIMA_SESION_MS / 1000)}`
+    ];
+    if (segura) partes.push('Secure');
 
-        const sesion = sesionesCasaBarro.get(token);
-        db.get(
-            `SELECT id, nombre, correo, rol, empresa, telefono
-             FROM usuarios
-             WHERE id = ?`,
-            [sesion.usuario_id],
-            (err, usuario) => {
-                if (err) return reject(err);
-                if (!usuario) {
-                    sesionesCasaBarro.delete(token);
-                    return resolve(null);
-                }
-                resolve({ ...usuario, token });
-            }
+    res.setHeader('Set-Cookie', partes.join('; '));
+}
+
+function limpiarCookieSesionSeguridad(res) {
+    res.setHeader('Set-Cookie', `${NOMBRE_COOKIE_SESION}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`);
+}
+
+async function crearSesionCasaBarro(usuario) {
+    const token = crypto.randomBytes(32).toString('hex');
+    const ahora = Date.now();
+
+    // Se ejecuta en la cola exclusiva para no cruzarse con una compra o recarga en curso
+    // (todo el servidor comparte una sola conexión SQLite).
+    await ejecutarExclusivoTienda(async () => {
+        await dbRunSCM(
+            `INSERT INTO sesiones (token_hash, usuario_id, creada_en, ultimo_uso, expira_en)
+             VALUES (?, ?, ?, ?, ?)`,
+            [hashTokenSeguridad(token), usuario.id, ahora, ahora, ahora + DURACION_SESION_MS]
+        );
+
+        // Solo se conservan las sesiones más recientes de cada usuario
+        await dbRunSCM(
+            `DELETE FROM sesiones
+             WHERE usuario_id = ?
+               AND token_hash NOT IN (
+                   SELECT token_hash FROM sesiones WHERE usuario_id = ? ORDER BY creada_en DESC LIMIT ?
+               )`,
+            [usuario.id, usuario.id, MAX_SESIONES_POR_USUARIO]
         );
     });
+
+    return { token, expira_en: ahora + DURACION_SESION_MS };
+}
+
+async function cerrarSesionesUsuarioSeguridad(usuarioId, exceptoHash = null) {
+    await dbRunSCM(
+        'DELETE FROM sesiones WHERE usuario_id = ? AND token_hash <> ?',
+        [usuarioId, exceptoHash || '']
+    );
+}
+
+async function obtenerUsuarioSesion(req) {
+    const token = tokenDesdeRequest(req);
+    if (!token) return null;
+
+    const hash = hashTokenSeguridad(token);
+    const fila = await dbGetSCM(
+        `SELECT u.id, u.nombre, u.correo, u.rol, u.empresa, u.telefono,
+                u.estado AS estado_cuenta, s.creada_en, s.expira_en
+         FROM sesiones s
+         INNER JOIN usuarios u ON u.id = s.usuario_id
+         WHERE s.token_hash = ?`,
+        [hash]
+    );
+
+    if (!fila) return null;
+
+    const ahora = Date.now();
+
+    if (fila.expira_en <= ahora || fila.estado_cuenta !== 'activo') {
+        await dbRunSCM('DELETE FROM sesiones WHERE token_hash = ?', [hash]);
+        return null;
+    }
+
+    // Renovación deslizante: mientras la usen, la sesión se extiende (sin pasar de 7 días)
+    let expiraEn = fila.expira_en;
+    if (expiraEn - ahora < DURACION_SESION_MS / 2) {
+        const nueva = Math.min(ahora + DURACION_SESION_MS, fila.creada_en + DURACION_MAXIMA_SESION_MS);
+        if (nueva > expiraEn) {
+            await dbRunSCM('UPDATE sesiones SET expira_en = ?, ultimo_uso = ? WHERE token_hash = ?', [nueva, ahora, hash]);
+            expiraEn = nueva;
+        }
+    }
+
+    return {
+        id: fila.id, nombre: fila.nombre, correo: fila.correo, rol: fila.rol,
+        empresa: fila.empresa, telefono: fila.telefono,
+        token, sesion_hash: hash, expira_en: expiraEn
+    };
+}
+
+// Cabeceras básicas, comprobación de origen para peticiones con cookie y
+// mensaje amable cuando una llave foránea impide una acción.
+function medidasSeguridadBasicas(req, res, next) {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'same-origin');
+
+    const cambiaDatos = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+
+    if (cambiaDatos && origenTokenSesion(req) === 'cookie' && req.headers.origin) {
+        let host = null;
+        try { host = new URL(req.headers.origin).host; } catch (error) { host = null; }
+
+        if (host !== req.headers.host) {
+            return res.status(403).json({ error: 'Origen de la petición no permitido.' });
+        }
+    }
+
+    const responderJson = res.json.bind(res);
+    res.json = cuerpo => {
+        if (res.statusCode === 500 && cuerpo && typeof cuerpo.error === 'string' && /FOREIGN KEY constraint failed/i.test(cuerpo.error)) {
+            res.status(409);
+            return responderJson({ error: 'No se puede completar la acción porque hay información relacionada (pedidos, historial o registros ligados).' });
+        }
+        return responderJson(cuerpo);
+    };
+
+    next();
+}
+
+// Al borrar un usuario se conservan sus registros históricos (sin autor) en vez de borrarlos
+async function liberarReferenciasUsuarioSeguridad(usuarioId) {
+    const tablas = await dbAllSCM("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'");
+
+    for (const { name } of tablas) {
+        const llaves = await dbAllSCM(`PRAGMA foreign_key_list("${name}")`);
+
+        for (const llave of llaves) {
+            if (llave.table !== 'usuarios' || name === 'sesiones') continue;
+
+            try {
+                await dbRunSCM(`UPDATE "${name}" SET "${llave.from}" = NULL WHERE "${llave.from}" = ?`, [usuarioId]);
+            } catch (error) {
+                // Columna obligatoria: la llave foránea impedirá el borrado y se avisará al usuario
+            }
+        }
+    }
+}
+
+async function inicializarSeguridadTienda() {
+    const ejecutar = (sql, parametros = []) => new Promise((resolve, reject) => {
+        db.run(sql, parametros, function (error) { return error ? reject(error) : resolve(this); });
+    });
+    const consultar = (sql, parametros = []) => new Promise((resolve, reject) => {
+        db.all(sql, parametros, (error, filas) => (error ? reject(error) : resolve(filas)));
+    });
+
+    try {
+        await ejecutar(`
+            CREATE TABLE IF NOT EXISTS sesiones (
+                token_hash TEXT PRIMARY KEY,
+                usuario_id INTEGER NOT NULL,
+                creada_en INTEGER NOT NULL,
+                ultimo_uso INTEGER NOT NULL,
+                expira_en INTEGER NOT NULL,
+                FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE
+            )
+        `);
+        await ejecutar('CREATE INDEX IF NOT EXISTS ix_sesiones_usuario ON sesiones (usuario_id)');
+        await ejecutar('CREATE INDEX IF NOT EXISTS ix_sesiones_expira ON sesiones (expira_en)');
+        await ejecutar('DELETE FROM sesiones WHERE expira_en <= ?', [Date.now()]);
+
+        // Cifra las contraseñas que aún estén en texto plano (se ejecuta una sola vez por usuario)
+        const usuarios = await consultar('SELECT id, password FROM usuarios');
+        let cifradas = 0;
+
+        for (const usuario of usuarios) {
+            if (usuario.password && !esHashPasswordTienda(usuario.password)) {
+                const hash = await hashearPasswordTienda(usuario.password);
+                const resultado = await ejecutar(
+                    'UPDATE usuarios SET password = ? WHERE id = ? AND password = ?',
+                    [hash, usuario.id, usuario.password]
+                );
+                cifradas += resultado.changes;
+            }
+        }
+
+        if (cifradas) console.log(`Seguridad: ${cifradas} contraseña(s) existentes se cifraron.`);
+
+        setInterval(() => {
+            db.run('DELETE FROM sesiones WHERE expira_en <= ?', [Date.now()]);
+            const ahora = Date.now();
+            for (const [clave, registro] of intentosSeguridad) {
+                if (ahora - registro.desde > 60 * 60 * 1000) intentosSeguridad.delete(clave);
+            }
+        }, 60 * 60 * 1000).unref();
+    } catch (error) {
+        console.error('Error inicializando la seguridad:', error.message);
+    }
+}
+
+// ============================================================
+// MIGRACIONES SQL (backend/migraciones/*.sql)
+// Cada archivo se ejecuta una sola vez y queda registrado en
+// la tabla migraciones_aplicadas.
+// ============================================================
+async function aplicarMigracionesSQL() {
+    const carpeta = path.join(__dirname, 'migraciones');
+
+    try {
+        await dbRunSCM(`
+            CREATE TABLE IF NOT EXISTS migraciones_aplicadas (
+                nombre TEXT PRIMARY KEY,
+                fecha DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        `);
+
+        if (!fs.existsSync(carpeta)) return;
+
+        const archivos = fs.readdirSync(carpeta)
+            .filter(nombre => nombre.toLowerCase().endsWith('.sql'))
+            .sort();
+
+        for (const nombre of archivos) {
+            const aplicada = await dbGetSCM('SELECT nombre FROM migraciones_aplicadas WHERE nombre = ?', [nombre]);
+            if (aplicada) continue;
+
+            const sql = fs.readFileSync(path.join(carpeta, nombre), 'utf8');
+
+            await ejecutarExclusivoTienda(() => new Promise((resolve, reject) => {
+                db.exec(`BEGIN IMMEDIATE TRANSACTION;\n${sql}\nCOMMIT;`, error => {
+                    if (!error) return resolve();
+                    db.exec('ROLLBACK', () => reject(error));
+                });
+            }));
+
+            await dbRunSCM('INSERT INTO migraciones_aplicadas (nombre) VALUES (?)', [nombre]);
+            console.log(`Migración aplicada: ${nombre}`);
+        }
+    } catch (error) {
+        console.error('Error aplicando migraciones SQL:', error.message);
+    }
+}
+
+// ============================================================
+// CORREO ELECTRÓNICO · GMAIL SMTP CON CONTRASEÑA DE APLICACIÓN
+// MAIL_HOST=smtp.gmail.com  MAIL_PORT=587 (tls/STARTTLS) o 465 (ssl)
+// Un fallo de red o de credenciales NUNCA rompe el flujo principal:
+// enviarCorreoCasaBarro() no lanza errores, solo los registra.
+// ============================================================
+const CONFIG_CORREO = {
+    host: String(process.env.MAIL_HOST || 'smtp.gmail.com').trim(),
+    puerto: Number(process.env.MAIL_PORT) || 587,
+    usuario: String(process.env.MAIL_USERNAME || '').trim(),
+    // Google muestra la contraseña de aplicación con espacios; se eliminan por si se copiaron
+    password: String(process.env.MAIL_PASSWORD || '').replace(/\s+/g, ''),
+    cifrado: String(process.env.MAIL_ENCRYPTION || 'tls').trim().toLowerCase(),
+    remitente: String(process.env.MAIL_FROM_ADDRESS || process.env.MAIL_USERNAME || '').trim(),
+    nombreRemitente: String(process.env.MAIL_FROM_NAME || 'Casa Barro').trim(),
+    correoSoporte: String(process.env.MAIL_SUPPORT_ADDRESS || '').trim()
+};
+
+const URL_PUBLICA_APP = String(process.env.APP_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
+
+let transportadorCorreo = null;
+
+function correoConfigurado() {
+    return Boolean(CONFIG_CORREO.usuario && CONFIG_CORREO.password && CONFIG_CORREO.remitente);
+}
+
+function obtenerTransportadorCorreo() {
+    if (!correoConfigurado()) return null;
+
+    if (!transportadorCorreo) {
+        const ssl = CONFIG_CORREO.cifrado === 'ssl' || CONFIG_CORREO.puerto === 465;
+
+        transportadorCorreo = nodemailer.createTransport({
+            host: CONFIG_CORREO.host,
+            port: CONFIG_CORREO.puerto,
+            secure: ssl,              // 465: SSL directo
+            requireTLS: !ssl,         // 587: obliga STARTTLS
+            auth: {
+                user: CONFIG_CORREO.usuario,
+                pass: CONFIG_CORREO.password
+            },
+            tls: { minVersion: 'TLSv1.2', servername: CONFIG_CORREO.host },
+            connectionTimeout: 15000,
+            greetingTimeout: 10000,
+            socketTimeout: 20000
+        });
+    }
+
+    return transportadorCorreo;
+}
+
+async function verificarConexionCorreo() {
+    const transportador = obtenerTransportadorCorreo();
+
+    if (!transportador) {
+        console.warn('Correo: faltan MAIL_USERNAME / MAIL_PASSWORD / MAIL_FROM_ADDRESS en .env. Los correos no se enviarán.');
+        return;
+    }
+
+    try {
+        await transportador.verify();
+        console.log(`Correo: conectado a ${CONFIG_CORREO.host}:${CONFIG_CORREO.puerto} como ${CONFIG_CORREO.usuario}.`);
+    } catch (error) {
+        console.warn(`Correo: no se pudo verificar la conexión SMTP (${error.code || ''} ${error.message}). Revisa la contraseña de aplicación.`);
+    }
+}
+
+function escaparHtmlCorreo(valor) {
+    return String(valor ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+}
+
+// Plantilla HTML de correo. Los clientes de correo (Gmail, Outlook) no cargan
+// hojas de estilo externas, por eso este HTML de correo lleva estilos propios.
+function plantillaCorreoCasaBarro({ titulo, parrafos = [], boton = null, nota = null }) {
+    const cuerpo = parrafos
+        .map(p => `<p style="margin:0 0 14px 0;line-height:1.55;color:#3c4a45;">${escaparHtmlCorreo(p).replace(/\n/g, '<br>')}</p>`)
+        .join('');
+
+    const accion = boton
+        ? `<p style="margin:22px 0;text-align:center;"><a href="${escaparHtmlCorreo(boton.url)}" style="background:#3c4a45;color:#ffffff;text-decoration:none;padding:12px 26px;border-radius:8px;font-weight:bold;display:inline-block;">${escaparHtmlCorreo(boton.texto)}</a></p>
+           <p style="margin:0 0 14px 0;font-size:12px;color:#888;word-break:break-all;">Si el botón no funciona, copia este enlace en tu navegador:<br>${escaparHtmlCorreo(boton.url)}</p>`
+        : '';
+
+    const pie = nota ? `<p style="margin:18px 0 0 0;font-size:12px;color:#888;">${escaparHtmlCorreo(nota)}</p>` : '';
+
+    return `<!DOCTYPE html><html lang="es"><body style="margin:0;padding:0;background:#f4efe6;font-family:Arial,Helvetica,sans-serif;">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f4efe6;padding:24px 0;"><tr><td align="center">
+            <table role="presentation" width="560" cellpadding="0" cellspacing="0" style="max-width:560px;width:100%;background:#ffffff;border-radius:12px;overflow:hidden;">
+                <tr><td style="background:#3c4a45;padding:18px 26px;color:#ffffff;font-size:20px;font-weight:bold;">Casa <span style="color:#d9a066;">BARRO</span></td></tr>
+                <tr><td style="padding:26px;">
+                    <h2 style="margin:0 0 16px 0;color:#3c4a45;font-size:20px;">${escaparHtmlCorreo(titulo)}</h2>
+                    ${cuerpo}${accion}${pie}
+                </td></tr>
+                <tr><td style="padding:14px 26px;background:#fcf9f2;color:#999;font-size:11px;">Este es un mensaje automático de Casa Barro. No respondas a este correo.</td></tr>
+            </table>
+        </td></tr></table>
+    </body></html>`;
+}
+
+async function registrarCorreoEnviado({ para, asunto, tipo, estado, error = null }) {
+    try {
+        await dbRunSCM(
+            `INSERT INTO correos_enviados (destinatario, asunto, tipo, estado, error)
+             VALUES (?, ?, ?, ?, ?)`,
+            [String(para).slice(0, 160), String(asunto).slice(0, 200), tipo, estado, error ? String(error).slice(0, 300) : null]
+        );
+    } catch (errorBitacora) {
+        // La tabla puede no existir aún en el primer arranque; no es crítico
+    }
+}
+
+// Envía un correo y devuelve { enviado, error }. Nunca lanza excepciones.
+async function enviarCorreoCasaBarro({ para, asunto, titulo, parrafos = [], boton = null, nota = null, tipo = 'notificacion' }) {
+    const destinatario = String(para || '').trim();
+
+    if (!REGEX_CORREO_SEGURIDAD.test(destinatario)) {
+        return { enviado: false, error: 'Destinatario no válido.' };
+    }
+
+    const transportador = obtenerTransportadorCorreo();
+
+    if (!transportador) {
+        console.warn(`Correo no enviado (${tipo}) a ${destinatario}: servicio SMTP sin configurar.`);
+        await registrarCorreoEnviado({ para: destinatario, asunto, tipo, estado: 'omitido', error: 'SMTP sin configurar' });
+        return { enviado: false, error: 'Servicio de correo sin configurar.' };
+    }
+
+    const texto = [titulo, '', ...parrafos, boton ? `${boton.texto}: ${boton.url}` : '', nota || '']
+        .filter(linea => linea !== null)
+        .join('\n');
+
+    try {
+        await transportador.sendMail({
+            from: { name: CONFIG_CORREO.nombreRemitente, address: CONFIG_CORREO.remitente },
+            to: destinatario,
+            subject: asunto,
+            text: texto,
+            html: plantillaCorreoCasaBarro({ titulo, parrafos, boton, nota })
+        });
+
+        await registrarCorreoEnviado({ para: destinatario, asunto, tipo, estado: 'enviado' });
+        return { enviado: true, error: null };
+    } catch (error) {
+        console.error(`Error enviando correo (${tipo}) a ${destinatario}:`, error.code || '', error.message);
+        await registrarCorreoEnviado({ para: destinatario, asunto, tipo, estado: 'error', error: `${error.code || ''} ${error.message}` });
+        return { enviado: false, error: error.message };
+    }
+}
+
+// Dispara el envío sin esperar la respuesta (la petición HTTP no se retrasa)
+function enviarCorreoEnSegundoPlano(datos) {
+    setImmediate(() => {
+        enviarCorreoCasaBarro(datos).catch(error => {
+            console.error('Error inesperado en el envío de correo:', error.message);
+        });
+    });
+}
+
+// ============================================================
+// CAPTCHA · CLOUDFLARE TURNSTILE
+// Se valida en el servidor en Login, Registro, Recuperación de
+// contraseña y Soporte/Contacto. Las llaves por defecto son las
+// llaves de PRUEBA oficiales de Cloudflare (siempre aprueban);
+// en producción define TURNSTILE_SITE_KEY y TURNSTILE_SECRET_KEY.
+// ============================================================
+const CAPTCHA_HABILITADO = String(process.env.CAPTCHA_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
+const TURNSTILE_SITE_KEY = String(process.env.TURNSTILE_SITE_KEY || '1x00000000000000000000AA').trim();
+const TURNSTILE_SECRET_KEY = String(process.env.TURNSTILE_SECRET_KEY || '1x0000000000000000000000000000000AA').trim();
+const URL_VERIFICACION_TURNSTILE = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
+
+async function verificarCaptchaTienda(req) {
+    if (!CAPTCHA_HABILITADO) return true;
+
+    const token = String(req.body?.captcha_token || '').trim();
+
+    if (!token || token.length > 2048) {
+        throw errorTienda(400, 'Completa la verificación de seguridad (CAPTCHA).');
+    }
+
+    const cuerpo = new URLSearchParams({
+        secret: TURNSTILE_SECRET_KEY,
+        response: token,
+        remoteip: ipSolicitudSeguridad(req)
+    });
+
+    let resultado;
+
+    try {
+        const respuesta = await fetch(URL_VERIFICACION_TURNSTILE, {
+            method: 'POST',
+            body: cuerpo,
+            signal: AbortSignal.timeout(8000)
+        });
+        resultado = await respuesta.json();
+    } catch (error) {
+        console.error('CAPTCHA: no se pudo contactar a Cloudflare:', error.message);
+        throw errorTienda(503, 'No pudimos validar la verificación de seguridad. Intenta de nuevo en un momento.');
+    }
+
+    if (!resultado || resultado.success !== true) {
+        throw errorTienda(400, 'La verificación de seguridad (CAPTCHA) no es válida o expiró. Vuelve a intentarlo.');
+    }
+
+    return true;
+}
+
+app.get('/api/config/captcha', (req, res) => {
+    res.json({
+        habilitado: CAPTCHA_HABILITADO,
+        proveedor: 'turnstile',
+        site_key: CAPTCHA_HABILITADO ? TURNSTILE_SITE_KEY : null
+    });
+});
+
+// ============================================================
+// COLA EXCLUSIVA PARA RUTAS CON TRANSACCIONES
+// Todo el servidor comparte una sola conexión SQLite: dos
+// "BEGIN" simultáneos provocan errores o mezclan operaciones
+// (por ejemplo, una compra descontando insumos mientras otra
+// ruta registra un movimiento). Estas rutas esperan su turno.
+// ============================================================
+function rutaExclusivaTienda(manejador) {
+    return (req, res, next) => ejecutarExclusivoTienda(() => new Promise(resolve => {
+        let terminado = false;
+        const terminar = () => {
+            if (!terminado) {
+                terminado = true;
+                resolve();
+            }
+        };
+
+        res.once('finish', terminar);
+        res.once('close', terminar);
+
+        Promise.resolve()
+            .then(() => manejador(req, res, next))
+            .catch(error => {
+                console.error('Error en ruta exclusiva:', error);
+                if (!res.headersSent) {
+                    res.status(error.status || 500).json({ error: error.message || 'No se pudo completar la operación.' });
+                }
+                terminar();
+            });
+    }));
 }
 
 function reglaAccesoCasaBarro(req) {
@@ -842,7 +1560,7 @@ function reglaAccesoCasaBarro(req) {
 
     if (ruta.startsWith('/api/productos')) {
         return metodo === 'GET'
-            ? { roles: ROLES_INTERNOS }
+            ? { roles: ROLES_OPERATIVOS }
             : { roles: ['admin', 'logistica'] };
     }
 
@@ -857,7 +1575,7 @@ function reglaAccesoCasaBarro(req) {
 
     if (ruta.startsWith('/api/ordenes')) {
         if (metodo === 'GET') {
-            return { roles: ROLES_INTERNOS };
+            return { roles: ROLES_OPERATIVOS };
         }
 
         if (metodo === 'POST' && ruta === '/api/ordenes') {
@@ -889,7 +1607,7 @@ function reglaAccesoCasaBarro(req) {
         if (metodo === 'PUT') {
             return { roles: ['admin'] };
         }
-        return { roles: ROLES_INTERNOS };
+        return { roles: ROLES_OPERATIVOS };
     }
 
     return null;
@@ -898,61 +1616,135 @@ function reglaAccesoCasaBarro(req) {
 // ============================================================
 // AUTENTICACIÓN PÚBLICA
 // ============================================================
-app.post('/api/registro', (req, res) => {
-    const { nombre, correo, password, empresa } = req.body;
-    if (!nombre || !correo || !password) return res.status(400).json({ error: 'Datos incompletos' });
+async function registrarClienteCasaBarro(req, res) {
+    try {
+        const ip = ipSolicitudSeguridad(req);
+        exigirSinBloqueoSeguridad(res, `registro|${ip}`, LIMITE_REGISTRO_IP, 'Hiciste demasiados registros desde esta conexión.');
+        registrarIntentoSeguridad(`registro|${ip}`, LIMITE_REGISTRO_IP);
 
-    // El registro público siempre crea cuentas de cliente.
-    // Los roles internos solo pueden asignarse desde Personal / Roles por un administrador.
-    const rolUsuario = 'cliente';
-    db.run(`INSERT INTO usuarios (nombre, correo, password, rol, empresa) VALUES (?, ?, ?, ?, ?)`, 
-    [nombre, correo, password, rolUsuario, empresa], function(err) {
-        if (err) return res.status(400).json({ error: 'El correo ya está registrado.' });
-        const nuevoUsuarioId = this.lastID;
+        await verificarCaptchaTienda(req);
 
-        db.run(`INSERT INTO clientes (nombre, correo, empresa) VALUES (?, ?, ?)`, [nombre, correo, empresa], function(errCrm) {
-            if (errCrm) return res.status(400).json({ error: 'No se pudo crear el registro CRM.' });
-            res.status(201).json({ mensaje: 'Usuario registrado', id: nuevoUsuarioId });
-        });
-    });
-});
+        const nombre = validarNombreSeguridad(req.body?.nombre);
+        const correo = validarCorreoSeguridad(req.body?.correo);
+        const password = validarPasswordTienda(req.body?.password, { correo });
+        const empresa = String(req.body?.empresa || '').trim().slice(0, 80) || null;
+        const telefono = String(req.body?.telefono || '').trim();
 
-function loginCasaBarro(req, res) {
-    const { correo, password } = req.body;
-    if (!correo || !password) {
-        return res.status(400).json({ error: 'Datos incompletos' });
-    }
-
-    db.get(
-        `SELECT id, nombre, correo, rol, empresa, telefono
-         FROM usuarios
-         WHERE correo = ? AND password = ?`,
-        [correo, password],
-        (err, row) => {
-            if (err) return res.status(500).json({ error: err.message });
-            if (!row) return res.status(401).json({ error: 'Credenciales incorrectas' });
-
-            const token = crearSesionCasaBarro(row);
-
-            if (esRolInterno(row.rol)) {
-                registrarActividad(
-                    row.id,
-                    'SESION',
-                    'Sistema',
-                    'Inició sesión en el sistema',
-                    'usuario',
-                    row.id
-                );
-            }
-
-            res.json({
-                mensaje: 'Éxito',
-                usuario: row,
-                token,
-                permisos: permisosRolSistema(row.rol)
-            });
+        if (telefono && !REGEX_TELEFONO_TIENDA.test(telefono)) {
+            throw errorTienda(400, 'El teléfono solo puede llevar números, espacios, +, - y paréntesis (7 a 20 caracteres).');
         }
-    );
+
+        if (await dbGetSCM('SELECT id FROM usuarios WHERE LOWER(correo) = ?', [correo])) {
+            throw errorTienda(409, 'El correo ya está registrado.');
+        }
+
+        // Un cliente creado por el personal en el CRM no se puede "reclamar" sin verificar el correo
+        if (await dbGetSCM('SELECT id FROM clientes WHERE LOWER(correo) = ?', [correo])) {
+            throw errorTienda(409, 'Este correo ya existe en nuestro registro de clientes. Contacta a Casa Barro para activar tu cuenta.');
+        }
+
+        const hash = await hashearPasswordTienda(password);
+
+        // El registro público siempre crea cuentas de cliente; los roles internos solo los asigna un administrador.
+        const usuarioId = await ejecutarTransaccionTienda(async () => {
+            const usuario = await dbRunSCM(
+                `INSERT INTO usuarios (nombre, correo, password, rol, empresa, telefono, estado)
+                 VALUES (?, ?, ?, 'cliente', ?, ?, 'activo')`,
+                [nombre, correo, hash, empresa, telefono || null]
+            );
+            const cliente = await dbRunSCM(
+                `INSERT INTO clientes (nombre, correo, telefono, empresa, usuario_id) VALUES (?, ?, ?, ?, ?)`,
+                [nombre, correo, telefono || null, empresa, usuario.lastID]
+            );
+            await dbRunSCM('INSERT OR IGNORE INTO monedero (cliente_id, saldo) VALUES (?, 0)', [cliente.lastID]);
+
+            return usuario.lastID;
+        });
+
+        enviarCorreoEnSegundoPlano({
+            para: correo,
+            tipo: 'bienvenida',
+            asunto: 'Bienvenido a Casa Barro',
+            titulo: `¡Hola, ${nombre.split(' ')[0]}!`,
+            parrafos: [
+                'Tu cuenta en Casa Barro se creó correctamente.',
+                'Ya puedes iniciar sesión para hacer pedidos, usar tu monedero y contactarnos desde tu perfil.'
+            ],
+            boton: { texto: 'Iniciar sesión', url: `${URL_PUBLICA_APP}/login.html` },
+            nota: 'Si tú no creaste esta cuenta, ignora este mensaje.'
+        });
+
+        res.status(201).json({ mensaje: 'Usuario registrado', id: usuarioId });
+    } catch (error) {
+        responderErrorTienda(res, error, 'No se pudo completar el registro.');
+    }
+}
+
+app.post('/api/registro', registrarClienteCasaBarro);
+app.post('/api/auth/registro', registrarClienteCasaBarro);
+
+async function loginCasaBarro(req, res) {
+    try {
+        const correo = String(req.body?.correo ?? '').trim().toLowerCase();
+        const password = String(req.body?.password ?? '');
+
+        if (!correo || !password) {
+            return res.status(400).json({ error: 'Datos incompletos' });
+        }
+
+        const ip = ipSolicitudSeguridad(req);
+        const claveCorreo = `login|${ip}|${correo}`;
+        const claveIp = `login-ip|${ip}`;
+
+        exigirSinBloqueoSeguridad(res, claveCorreo, LIMITE_LOGIN_CORREO, 'Demasiados intentos fallidos.');
+        exigirSinBloqueoSeguridad(res, claveIp, LIMITE_LOGIN_IP, 'Demasiados intentos fallidos desde esta conexión.');
+
+        await verificarCaptchaTienda(req);
+
+        const usuario = await dbGetSCM(
+            `SELECT id, nombre, correo, rol, empresa, telefono, password, estado
+             FROM usuarios WHERE LOWER(correo) = ?`,
+            [correo]
+        );
+
+        const { valido, legado } = await verificarPasswordTienda(password, usuario ? usuario.password : null);
+
+        if (!usuario || !valido) {
+            registrarIntentoSeguridad(claveCorreo, LIMITE_LOGIN_CORREO);
+            registrarIntentoSeguridad(claveIp, LIMITE_LOGIN_IP);
+            return res.status(401).json({ error: 'Credenciales incorrectas' });
+        }
+
+        if (usuario.estado !== 'activo') {
+            return res.status(403).json({ error: 'Tu cuenta está inactiva. Contacta a Casa Barro.' });
+        }
+
+        limpiarIntentosSeguridad(claveCorreo);
+
+        if (legado) {
+            await dbRunSCM('UPDATE usuarios SET password = ? WHERE id = ?', [await hashearPasswordTienda(password), usuario.id]);
+        }
+
+        const sesion = await crearSesionCasaBarro(usuario);
+        establecerCookieSesionSeguridad(req, res, sesion.token);
+
+        if (esRolInterno(usuario.rol)) {
+            registrarActividad(usuario.id, 'SESION', 'Sistema', 'Inició sesión en el sistema', 'usuario', usuario.id);
+        }
+
+        res.json({
+            mensaje: 'Éxito',
+            usuario: {
+                id: usuario.id, nombre: usuario.nombre, correo: usuario.correo,
+                rol: usuario.rol, empresa: usuario.empresa, telefono: usuario.telefono
+            },
+            token: sesion.token,
+            expira_en: new Date(sesion.expira_en).toISOString(),
+            permisos: permisosRolSistema(usuario.rol)
+        });
+    } catch (error) {
+        responderErrorTienda(res, error, 'No se pudo iniciar sesión.');
+    }
 }
 
 // Ruta conservada para no romper el frontend existente.
@@ -961,27 +1753,280 @@ app.post('/api/login', loginCasaBarro);
 // Alias solicitado por la integración ERP.
 app.post('/api/auth/login', loginCasaBarro);
 
-app.post('/api/logout', async (req, res) => {
-    const token = tokenDesdeRequest(req);
-    let usuarioId = Number(req.body?.usuario_id) || null;
+async function logoutCasaBarro(req, res) {
+    try {
+        const token = tokenDesdeRequest(req);
+        let usuarioId = null;
 
-    if (token && sesionesCasaBarro.has(token)) {
-        usuarioId = sesionesCasaBarro.get(token).usuario_id;
-        sesionesCasaBarro.delete(token);
+        if (token) {
+            const hash = hashTokenSeguridad(token);
+            const sesion = await dbGetSCM('SELECT usuario_id FROM sesiones WHERE token_hash = ?', [hash]);
+
+            if (sesion) {
+                usuarioId = sesion.usuario_id;
+                await dbRunSCM('DELETE FROM sesiones WHERE token_hash = ?', [hash]);
+            }
+        }
+
+        limpiarCookieSesionSeguridad(res);
+
+        if (usuarioId) {
+            registrarActividad(usuarioId, 'SESION', 'Sistema', 'Cerró sesión en el sistema', 'usuario', usuarioId);
+        }
+
+        res.json({ mensaje: 'Sesión cerrada' });
+    } catch (error) {
+        responderErrorTienda(res, error, 'No se pudo cerrar la sesión.');
     }
+}
 
-    if (usuarioId) {
-        registrarActividad(
-            usuarioId,
-            'SESION',
-            'Sistema',
-            'Cerró sesión en el sistema',
-            'usuario',
-            usuarioId
+app.post('/api/logout', logoutCasaBarro);
+app.post('/api/auth/logout', logoutCasaBarro);
+
+// Permite al navegador comprobar si su sesión sigue vigente (recuperación visual de sesión)
+app.get('/api/auth/sesion', async (req, res) => {
+    try {
+        const sesion = await obtenerUsuarioSesion(req);
+        if (!sesion) throw errorTienda(401, 'Tu sesión expiró. Inicia sesión de nuevo.');
+
+        res.json({
+            mensaje: 'Éxito',
+            usuario: {
+                id: sesion.id, nombre: sesion.nombre, correo: sesion.correo,
+                rol: sesion.rol, empresa: sesion.empresa, telefono: sesion.telefono
+            },
+            expira_en: new Date(sesion.expira_en).toISOString(),
+            permisos: permisosRolSistema(sesion.rol)
+        });
+    } catch (error) {
+        responderErrorTienda(res, error, 'No se pudo consultar la sesión.');
+    }
+});
+
+app.put('/api/auth/password', async (req, res) => {
+    try {
+        const sesion = await obtenerUsuarioSesion(req);
+        if (!sesion) throw errorTienda(401, 'Inicia sesión para cambiar tu contraseña.');
+
+        const clave = `password|${sesion.id}`;
+        exigirSinBloqueoSeguridad(res, clave, LIMITE_CAMBIO_PASSWORD, 'Demasiados intentos.');
+
+        const actual = String(req.body?.password_actual ?? '');
+        const nueva = String(req.body?.password_nueva ?? '');
+        const fila = await dbGetSCM('SELECT password FROM usuarios WHERE id = ?', [sesion.id]);
+        const { valido } = await verificarPasswordTienda(actual, fila.password);
+
+        if (!valido) {
+            registrarIntentoSeguridad(clave, LIMITE_CAMBIO_PASSWORD);
+            throw errorTienda(403, 'La contraseña actual no es correcta.');
+        }
+
+        validarPasswordTienda(nueva, { correo: sesion.correo });
+
+        if (nueva === actual) {
+            throw errorTienda(400, 'La nueva contraseña debe ser distinta a la actual.');
+        }
+
+        const hash = await hashearPasswordTienda(nueva);
+
+        await ejecutarTransaccionTienda(async () => {
+            await dbRunSCM('UPDATE usuarios SET password = ? WHERE id = ?', [hash, sesion.id]);
+            await cerrarSesionesUsuarioSeguridad(sesion.id, sesion.sesion_hash);
+        });
+
+        limpiarIntentosSeguridad(clave);
+        registrarActividad(sesion.id, 'EDICION', 'Seguridad', 'Cambió su contraseña', 'usuario', sesion.id);
+
+        enviarCorreoEnSegundoPlano({
+            para: sesion.correo,
+            tipo: 'password_cambiada',
+            asunto: 'Tu contraseña de Casa Barro cambió',
+            titulo: 'Contraseña actualizada',
+            parrafos: [
+                `Hola, ${sesion.nombre.split(' ')[0]}. La contraseña de tu cuenta se cambió correctamente.`,
+                'Si no fuiste tú, restablécela de inmediato desde la opción "¿Olvidaste tu contraseña?".'
+            ],
+            boton: { texto: 'Ir a Casa Barro', url: `${URL_PUBLICA_APP}/login.html` }
+        });
+
+        res.json({ mensaje: 'Contraseña actualizada. Cerramos tus otras sesiones por seguridad.' });
+    } catch (error) {
+        responderErrorTienda(res, error, 'No se pudo cambiar la contraseña.');
+    }
+});
+
+// ============================================================
+// RECUPERACIÓN DE CONTRASEÑA POR CORREO
+// POST /api/auth/recuperar            solicita el enlace (CAPTCHA)
+// GET  /api/auth/recuperar/validar    comprueba si el token sigue vigente
+// POST /api/auth/restablecer          guarda la nueva contraseña cifrada
+// El token viaja solo en el correo; en la base se guarda su hash SHA-256.
+// ============================================================
+const MINUTOS_TOKEN_RECUPERACION = Math.min(
+    Math.max(Number(process.env.RESET_TOKEN_MINUTES) || 30, 5),
+    24 * 60
+);
+const MENSAJE_RECUPERACION_GENERICO =
+    'Si el correo está registrado, te enviamos un enlace para restablecer tu contraseña. Revisa tu bandeja de entrada y la carpeta de spam.';
+
+function leerTokenRecuperacion(valor) {
+    const token = String(valor ?? '').trim();
+    return /^[a-f0-9]{64}$/.test(token) ? token : null;
+}
+
+async function buscarTokenRecuperacionVigente(token) {
+    return dbGetSCM(
+        `SELECT pr.id, pr.usuario_id, pr.expira_en, u.correo, u.nombre, u.estado
+         FROM password_resets pr
+         INNER JOIN usuarios u ON u.id = pr.usuario_id
+         WHERE pr.token_hash = ?
+           AND pr.usado_en IS NULL
+           AND pr.expira_en > ?`,
+        [hashTokenSeguridad(token), Date.now()]
+    );
+}
+
+app.post('/api/auth/recuperar', async (req, res) => {
+    try {
+        const ip = ipSolicitudSeguridad(req);
+        exigirSinBloqueoSeguridad(res, `recuperar-ip|${ip}`, LIMITE_RECUPERAR_IP, 'Hiciste demasiadas solicitudes desde esta conexión.');
+
+        const correo = validarCorreoSeguridad(req.body?.correo);
+
+        await verificarCaptchaTienda(req);
+
+        registrarIntentoSeguridad(`recuperar-ip|${ip}`, LIMITE_RECUPERAR_IP);
+
+        // Límite por correo: se responde igual para no revelar si la cuenta existe
+        const claveCorreo = `recuperar-correo|${correo}`;
+        if (segundosBloqueoSeguridad(claveCorreo, LIMITE_RECUPERAR_CORREO) > 0) {
+            return res.json({ mensaje: MENSAJE_RECUPERACION_GENERICO });
+        }
+        registrarIntentoSeguridad(claveCorreo, LIMITE_RECUPERAR_CORREO);
+
+        const usuario = await dbGetSCM(
+            'SELECT id, nombre, correo, rol, estado FROM usuarios WHERE LOWER(correo) = ?',
+            [correo]
         );
-    }
 
-    res.json({ mensaje: 'Sesión cerrada' });
+        if (usuario && usuario.estado === 'activo') {
+            const token = crypto.randomBytes(32).toString('hex');
+            const ahora = Date.now();
+            const expiraEn = ahora + MINUTOS_TOKEN_RECUPERACION * 60 * 1000;
+
+            await ejecutarTransaccionTienda(async () => {
+                // Solo el enlace más reciente sirve
+                await dbRunSCM(
+                    'UPDATE password_resets SET usado_en = ? WHERE usuario_id = ? AND usado_en IS NULL',
+                    [ahora, usuario.id]
+                );
+                await dbRunSCM(
+                    `INSERT INTO password_resets (usuario_id, token_hash, creado_en, expira_en, ip_solicitud)
+                     VALUES (?, ?, ?, ?, ?)`,
+                    [usuario.id, hashTokenSeguridad(token), ahora, expiraEn, String(ip).slice(0, 64)]
+                );
+            });
+
+            enviarCorreoEnSegundoPlano({
+                para: usuario.correo,
+                tipo: 'recuperacion_password',
+                asunto: 'Restablece tu contraseña de Casa Barro',
+                titulo: 'Restablecer contraseña',
+                parrafos: [
+                    `Hola, ${String(usuario.nombre).split(' ')[0]}. Recibimos una solicitud para restablecer la contraseña de tu cuenta.`,
+                    `El enlace es válido por ${MINUTOS_TOKEN_RECUPERACION} minutos y solo se puede usar una vez.`
+                ],
+                boton: { texto: 'Crear nueva contraseña', url: `${URL_PUBLICA_APP}/restablecer.html?token=${token}` },
+                nota: 'Si tú no lo solicitaste, ignora este correo: tu contraseña actual sigue funcionando.'
+            });
+
+            if (esRolInterno(usuario.rol)) {
+                registrarActividad(usuario.id, 'SEGURIDAD', 'Seguridad', 'Solicitó restablecer su contraseña', 'usuario', usuario.id);
+            }
+        }
+
+        res.json({ mensaje: MENSAJE_RECUPERACION_GENERICO });
+    } catch (error) {
+        responderErrorTienda(res, error, 'No se pudo procesar la solicitud.');
+    }
+});
+
+app.get('/api/auth/recuperar/validar', async (req, res) => {
+    try {
+        const token = leerTokenRecuperacion(req.query.token);
+        const registro = token ? await buscarTokenRecuperacionVigente(token) : null;
+
+        if (!registro || registro.estado !== 'activo') {
+            throw errorTienda(400, 'El enlace no es válido o ya expiró. Solicita uno nuevo.');
+        }
+
+        res.json({ mensaje: 'Éxito', valido: true, expira_en: new Date(registro.expira_en).toISOString() });
+    } catch (error) {
+        responderErrorTienda(res, error, 'No se pudo validar el enlace.');
+    }
+});
+
+app.post('/api/auth/restablecer', async (req, res) => {
+    try {
+        const ip = ipSolicitudSeguridad(req);
+        const claveIp = `restablecer-ip|${ip}`;
+        exigirSinBloqueoSeguridad(res, claveIp, LIMITE_RESTABLECER_IP, 'Demasiados intentos.');
+
+        const token = leerTokenRecuperacion(req.body?.token);
+        const password = String(req.body?.password ?? '');
+        const confirmacion = String(req.body?.password_confirmacion ?? password);
+
+        if (!token) {
+            registrarIntentoSeguridad(claveIp, LIMITE_RESTABLECER_IP);
+            throw errorTienda(400, 'El enlace no es válido o ya expiró. Solicita uno nuevo.');
+        }
+        if (password !== confirmacion) {
+            throw errorTienda(400, 'Las contraseñas no coinciden.');
+        }
+
+        const usuario = await ejecutarTransaccionTienda(async () => {
+            const registro = await buscarTokenRecuperacionVigente(token);
+
+            if (!registro || registro.estado !== 'activo') {
+                registrarIntentoSeguridad(claveIp, LIMITE_RESTABLECER_IP);
+                throw errorTienda(400, 'El enlace no es válido o ya expiró. Solicita uno nuevo.');
+            }
+
+            validarPasswordTienda(password, { correo: registro.correo });
+
+            const hash = await hashearPasswordTienda(password);
+            const ahora = Date.now();
+
+            await dbRunSCM('UPDATE usuarios SET password = ? WHERE id = ?', [hash, registro.usuario_id]);
+            await dbRunSCM(
+                'UPDATE password_resets SET usado_en = ? WHERE usuario_id = ? AND usado_en IS NULL',
+                [ahora, registro.usuario_id]
+            );
+            // Cualquier sesión abierta (posiblemente de un tercero) deja de valer
+            await dbRunSCM('DELETE FROM sesiones WHERE usuario_id = ?', [registro.usuario_id]);
+
+            return registro;
+        });
+
+        limpiarIntentosSeguridad(`login|${ip}|${String(usuario.correo).toLowerCase()}`);
+        registrarActividad(usuario.usuario_id, 'EDICION', 'Seguridad', 'Restableció su contraseña por correo', 'usuario', usuario.usuario_id);
+
+        enviarCorreoEnSegundoPlano({
+            para: usuario.correo,
+            tipo: 'password_restablecida',
+            asunto: 'Tu contraseña de Casa Barro fue restablecida',
+            titulo: 'Contraseña restablecida',
+            parrafos: [
+                `Hola, ${String(usuario.nombre).split(' ')[0]}. Tu contraseña se restableció correctamente y cerramos todas tus sesiones abiertas.`,
+                'Si no fuiste tú, contáctanos de inmediato.'
+            ],
+            boton: { texto: 'Iniciar sesión', url: `${URL_PUBLICA_APP}/login.html` }
+        });
+
+        res.json({ mensaje: 'Tu contraseña se actualizó. Ya puedes iniciar sesión.' });
+    } catch (error) {
+        responderErrorTienda(res, error, 'No se pudo restablecer la contraseña.');
+    }
 });
 
 // ============================================================
@@ -1013,7 +2058,9 @@ app.use(async (req, res, next) => {
         }
 
         if (regla.tipo === 'usuario-propio-o-admin') {
-            const objetivo = Number(req.params.id);
+            // En este punto Express aún no resolvió la ruta (req.params está vacío),
+            // por eso el id se toma directamente de la URL.
+            const objetivo = Number((req.path.match(/^\/api\/usuarios\/(\d+)/) || [])[1]);
             const esPropio = objetivo === Number(usuario.id);
             const esAdmin = usuario.rol === 'admin';
 
@@ -1061,22 +2108,42 @@ app.use(async (req, res, next) => {
 // ============================================================
 // GESTIÓN DE PERSONAL
 // ============================================================
-app.post('/api/personal', (req, res) => {
-    const { nombre, correo, password, rol, telefono, usuario_id_actor } = req.body;
-    if (!nombre || !correo || !password || !rol) return res.status(400).json({ error: 'Datos incompletos' });
-    if (!esRolInterno(rol)) return res.status(400).json({ error: 'Rol de empleado no válido.' });
+app.post('/api/personal', async (req, res) => {
+    try {
+        const { rol } = req.body || {};
+        const actorId = req.usuarioAutenticado ? req.usuarioAutenticado.id : null;
 
-    db.run(`INSERT INTO usuarios (nombre, correo, password, rol, telefono) VALUES (?, ?, ?, ?, ?)`,
-    [nombre, correo, password, rol, telefono], function(err) {
-        if (err) return res.status(400).json({ error: 'El correo ya está registrado.' });
-        const empleadoId = this.lastID;
-        registrarActividad(usuario_id_actor, 'ALTA', 'Personal', `Registró a ${nombre} con el rol ${rol}`, 'usuario', empleadoId);
-        res.status(201).json({ mensaje: 'Empleado registrado exitosamente', id: empleadoId });
-    });
+        if (!req.body?.nombre || !req.body?.correo || !req.body?.password || !rol) {
+            return res.status(400).json({ error: 'Datos incompletos' });
+        }
+        if (!esRolInterno(rol)) return res.status(400).json({ error: 'Rol de empleado no válido.' });
+
+        const nombre = validarNombreSeguridad(req.body.nombre);
+        const correo = validarCorreoSeguridad(req.body.correo);
+        const password = validarPasswordTienda(req.body.password, { correo });
+        const telefono = String(req.body.telefono || '').trim();
+
+        if (telefono && !REGEX_TELEFONO_TIENDA.test(telefono)) {
+            return res.status(400).json({ error: 'El teléfono solo puede llevar números, espacios, +, - y paréntesis (7 a 20 caracteres).' });
+        }
+        if (await dbGetSCM('SELECT id FROM usuarios WHERE LOWER(correo) = ?', [correo])) {
+            return res.status(400).json({ error: 'El correo ya está registrado.' });
+        }
+
+        const resultado = await dbRunSCM(
+            `INSERT INTO usuarios (nombre, correo, password, rol, telefono) VALUES (?, ?, ?, ?, ?)`,
+            [nombre, correo, await hashearPasswordTienda(password), rol, telefono || null]
+        );
+
+        registrarActividad(actorId, 'ALTA', 'Personal', `Registró a ${nombre} con el rol ${rol}`, 'usuario', resultado.lastID);
+        res.status(201).json({ mensaje: 'Empleado registrado exitosamente', id: resultado.lastID });
+    } catch (error) {
+        responderErrorTienda(res, error, 'No se pudo registrar al empleado.');
+    }
 });
 
 app.get('/api/personal', (req, res) => {
-    db.all(`SELECT id, nombre, correo, rol, telefono FROM usuarios WHERE rol IN ('admin', 'vendedor', 'logistica')`, [], (err, rows) => {
+    db.all(`SELECT id, nombre, correo, rol, telefono FROM usuarios WHERE rol IN (${ROLES_INTERNOS.map(() => '?').join(', ')})`, ROLES_INTERNOS, (err, rows) => {
         if (err) return res.status(500).json({ error: err.message });
         res.json({ mensaje: 'Éxito', data: rows });
     });
@@ -1172,76 +2239,157 @@ app.put('/api/usuarios/rol', async (req, res) => {
     }
 });
 
-app.put('/api/usuarios/:id', (req, res) => {
-    const { nombre, correo, password, telefono, rol, usuario_id_actor } = req.body;
-    const { id } = req.params;
+app.put('/api/usuarios/:id', async (req, res) => {
+    try {
+        const { nombre, correo, password, password_actual, telefono, rol } = req.body || {};
+        const id = Number(req.params.id);
+        const sesion = req.usuarioAutenticado;
 
-    db.get(`SELECT * FROM usuarios WHERE id = ?`, [id], (errBuscar, usuarioAnterior) => {
-        if (errBuscar) return res.status(500).json({ error: errBuscar.message });
-        if (!usuarioAnterior) return res.status(404).json({ error: 'Usuario no encontrado' });
+        const anterior = await dbGetSCM('SELECT * FROM usuarios WHERE id = ?', [id]);
+        if (!anterior) return res.status(404).json({ error: 'Usuario no encontrado' });
 
-        const passwordFinal = password?.trim() ? password : usuarioAnterior.password;
-        const rolFinal = rol || usuarioAnterior.rol;
+        const esPropio = Boolean(sesion) && Number(sesion.id) === id;
+        const esAdmin = Boolean(sesion) && sesion.rol === 'admin';
 
         if (rol && !esRolInterno(rol)) return res.status(400).json({ error: 'Rol de empleado no válido.' });
 
-        db.run(`UPDATE usuarios SET nombre = ?, correo = ?, password = ?, telefono = ?, rol = ? WHERE id = ?`,
-        [nombre, correo, passwordFinal, telefono, rolFinal, id], function(errActualizar) {
-            if (errActualizar) return res.status(500).json({ error: errActualizar.message });
+        // Solo un administrador puede cambiar roles (evita que alguien se promueva a sí mismo)
+        if (rol && rol !== anterior.rol && !esAdmin) {
+            return res.status(403).json({ error: 'Solo un administrador puede cambiar roles.' });
+        }
 
-            const actorId = usuario_id_actor || Number(id);
-            const esPerfilPropio = Number(actorId) === Number(id) && !rol;
-            
-            registrarActividad(actorId, 'EDICION', esPerfilPropio ? 'Configuración' : 'Personal', 
-                esPerfilPropio ? 'Actualizó la configuración de su cuenta' : `Actualizó los datos de ${nombre}`, 'usuario', Number(id));
-            res.json({ mensaje: 'Usuario actualizado exitosamente' });
-        });
-    });
+        const nombreFinal = validarNombreSeguridad(nombre);
+        const correoFinal = validarCorreoSeguridad(correo);
+        const rolFinal = rol || anterior.rol;
+        const telefonoFinal = String(telefono || '').trim();
+
+        if (telefonoFinal && !REGEX_TELEFONO_TIENDA.test(telefonoFinal)) {
+            return res.status(400).json({ error: 'El teléfono solo puede llevar números, espacios, +, - y paréntesis (7 a 20 caracteres).' });
+        }
+
+        let passwordFinal = anterior.password;
+        const cambiaPassword = typeof password === 'string' && password.trim() !== '';
+
+        if (cambiaPassword) {
+            // Cambiar la propia contraseña exige confirmar la actual
+            if (esPropio) {
+                const { valido } = await verificarPasswordTienda(String(password_actual ?? ''), anterior.password);
+                if (!valido) return res.status(403).json({ error: 'Confirma tu contraseña actual para cambiarla.' });
+            }
+
+            validarPasswordTienda(password, { correo: correoFinal });
+            passwordFinal = await hashearPasswordTienda(password);
+        }
+
+        const repetido = await dbGetSCM('SELECT id FROM usuarios WHERE LOWER(correo) = ? AND id <> ?', [correoFinal, id]);
+        if (repetido) return res.status(400).json({ error: 'El correo ya está registrado.' });
+
+        await dbRunSCM(
+            `UPDATE usuarios SET nombre = ?, correo = ?, password = ?, telefono = ?, rol = ? WHERE id = ?`,
+            [nombreFinal, correoFinal, passwordFinal, telefonoFinal || null, rolFinal, id]
+        );
+
+        // Si cambió la contraseña o el rol, las demás sesiones de esa cuenta dejan de valer
+        if (cambiaPassword || rolFinal !== anterior.rol) {
+            await cerrarSesionesUsuarioSeguridad(id, esPropio ? sesion.sesion_hash : null);
+        }
+
+        const actorId = sesion ? sesion.id : id;
+        const esPerfilPropio = Number(actorId) === id && !rol;
+
+        registrarActividad(actorId, 'EDICION', esPerfilPropio ? 'Configuración' : 'Personal',
+            esPerfilPropio ? 'Actualizó la configuración de su cuenta' : `Actualizó los datos de ${nombreFinal}`, 'usuario', id);
+        res.json({ mensaje: 'Usuario actualizado exitosamente' });
+    } catch (error) {
+        responderErrorTienda(res, error, 'No se pudo actualizar el usuario.');
+    }
 });
 
-app.delete('/api/usuarios/:id', (req, res) => {
-    const { usuario_id_actor } = req.body || {};
-    const targetId = Number(req.params.id);
+app.delete('/api/usuarios/:id', async (req, res) => {
+    try {
+        const targetId = Number(req.params.id);
+        const actorId = req.usuarioAutenticado ? req.usuarioAutenticado.id : null;
 
-    if (usuario_id_actor && Number(usuario_id_actor) === targetId) {
-        return res.status(400).json({ error: 'No puedes eliminar tu propia cuenta desde este panel.' });
-    }
+        if (actorId && Number(actorId) === targetId) {
+            return res.status(400).json({ error: 'No puedes eliminar tu propia cuenta desde este panel.' });
+        }
 
-    db.get(`SELECT nombre, rol FROM usuarios WHERE id = ?`, [targetId], (errBuscar, empleado) => {
-        if (errBuscar) return res.status(500).json({ error: errBuscar.message });
+        const empleado = await dbGetSCM('SELECT nombre, rol FROM usuarios WHERE id = ?', [targetId]);
         if (!empleado) return res.status(404).json({ error: 'Empleado no encontrado' });
 
-        db.run(`DELETE FROM usuarios WHERE id = ?`, [targetId], function(errEliminar) {
-            if (errEliminar) return res.status(500).json({ error: errEliminar.message });
-            registrarActividad(usuario_id_actor, 'BAJA', 'Personal', `Eliminó a ${empleado.nombre} (${empleado.rol})`, 'usuario', targetId);
-            res.json({ mensaje: 'Empleado eliminado correctamente' });
+        if (empleado.rol === 'admin') {
+            const { total } = await dbGetSCM(`SELECT COUNT(*) AS total FROM usuarios WHERE rol = 'admin'`);
+            if (total <= 1) return res.status(409).json({ error: 'Debe existir al menos un administrador.' });
+        }
+
+        await ejecutarTransaccionTienda(async () => {
+            await liberarReferenciasUsuarioSeguridad(targetId);
+            await dbRunSCM('DELETE FROM usuarios WHERE id = ?', [targetId]);
         });
-    });
+
+        registrarActividad(actorId, 'BAJA', 'Personal', `Eliminó a ${empleado.nombre} (${empleado.rol})`, 'usuario', targetId);
+        res.json({ mensaje: 'Empleado eliminado correctamente' });
+    } catch (error) {
+        if (error && /FOREIGN KEY/i.test(error.message || '')) {
+            return res.status(409).json({ error: 'No se puede eliminar: tiene registros históricos que dependen de esta cuenta.' });
+        }
+        responderErrorTienda(res, error, 'No se pudo eliminar al empleado.');
+    }
 });
 
 // ============================================================
 // CRM - CLIENTES E INTERACCIONES
 // ============================================================
-app.post('/api/clientes', (req, res) => {
-    const { nombre, correo, telefono, empresa, password, usuario_id } = req.body;
-    if (!nombre || !correo || !password) return res.status(400).json({ error: 'Nombre, correo y contraseña obligatorios' });
+app.post('/api/clientes', async (req, res) => {
+    try {
+        const { telefono, empresa } = req.body || {};
 
-    db.run(`INSERT INTO clientes (nombre, correo, telefono, empresa) VALUES (?, ?, ?, ?)`, [nombre, correo, telefono, empresa], function(err) {
-        if (err) return res.status(400).json({ error: 'El correo ya existe en el CRM' });
-        const nuevoClienteId = this.lastID;
+        if (!req.body?.nombre || !req.body?.correo || !req.body?.password) {
+            return res.status(400).json({ error: 'Nombre, correo y contraseña obligatorios' });
+        }
 
-        db.run(`INSERT INTO usuarios (nombre, correo, password, rol, empresa, telefono) VALUES (?, ?, ?, 'cliente', ?, ?)`, 
-        [nombre, correo, password, empresa, telefono], function(errUser) {
-            if (errUser) return res.status(400).json({ error: 'No se pudo crear el acceso del cliente.' });
-            
-            if (usuario_id) {
-                db.run(`INSERT INTO interacciones (cliente_id, usuario_id, tipo, descripcion) VALUES (?, ?, 'Registro', 'Alta de nuevo cliente en el sistema CRM.')`, 
-                [nuevoClienteId, usuario_id]);
-                registrarActividad(usuario_id, 'ALTA', 'Clientes', `Registró al cliente ${nombre}`, 'cliente', nuevoClienteId);
+        const actorId = req.usuarioAutenticado ? req.usuarioAutenticado.id : (req.body.usuario_id || null);
+        const nombre = validarNombreSeguridad(req.body.nombre);
+        const correo = validarCorreoSeguridad(req.body.correo);
+        const password = validarPasswordTienda(req.body.password, { correo });
+
+        if (await dbGetSCM('SELECT id FROM clientes WHERE LOWER(correo) = ?', [correo])) {
+            return res.status(400).json({ error: 'El correo ya existe en el CRM' });
+        }
+        if (await dbGetSCM('SELECT id FROM usuarios WHERE LOWER(correo) = ?', [correo])) {
+            return res.status(400).json({ error: 'No se pudo crear el acceso del cliente.' });
+        }
+
+        const hash = await hashearPasswordTienda(password);
+
+        const clienteId = await ejecutarTransaccionTienda(async () => {
+            const usuario = await dbRunSCM(
+                `INSERT INTO usuarios (nombre, correo, password, rol, empresa, telefono)
+                 VALUES (?, ?, ?, 'cliente', ?, ?)`,
+                [nombre, correo, hash, empresa || null, telefono || null]
+            );
+            const cliente = await dbRunSCM(
+                `INSERT INTO clientes (nombre, correo, telefono, empresa, usuario_id) VALUES (?, ?, ?, ?, ?)`,
+                [nombre, correo, telefono || null, empresa || null, usuario.lastID]
+            );
+            await dbRunSCM('INSERT OR IGNORE INTO monedero (cliente_id, saldo) VALUES (?, 0)', [cliente.lastID]);
+
+            if (actorId) {
+                await dbRunSCM(
+                    `INSERT INTO interacciones (cliente_id, usuario_id, tipo, descripcion)
+                     VALUES (?, ?, 'Registro', 'Alta de nuevo cliente en el sistema CRM.')`,
+                    [cliente.lastID, actorId]
+                );
             }
-            res.status(201).json({ mensaje: 'Cliente creado exitosamente', id: nuevoClienteId });
+
+            return cliente.lastID;
         });
-    });
+
+        if (actorId) registrarActividad(actorId, 'ALTA', 'Clientes', `Registró al cliente ${nombre}`, 'cliente', clienteId);
+        res.status(201).json({ mensaje: 'Cliente creado exitosamente', id: clienteId });
+    } catch (error) {
+        responderErrorTienda(res, error, 'No se pudo crear el cliente.');
+    }
 });
 
 app.put('/api/clientes/:id', (req, res) => {
@@ -2464,83 +3612,83 @@ app.get('/api/inventario', (req, res) => {
     });
 });
 
-app.post('/api/inventario/movimiento', (req, res) => {
-    const { insumo_id, producto_id, tipo, cantidad, motivo, usuario_id } = req.body;
-    const insumoId = Number(insumo_id);
-    const cantidadNum = Number(cantidad);
-    const tipoFinal = String(tipo || '').toLowerCase();
-    const motivoFinal = String(motivo || '').toLowerCase();
+app.post('/api/inventario/movimiento', async (req, res) => {
+    try {
+        const { insumo_id, producto_id, tipo, cantidad, motivo, usuario_id } = req.body || {};
+        const insumoId = Number(insumo_id);
+        const cantidadNum = Number(cantidad);
+        const tipoFinal = String(tipo || '').toLowerCase();
+        const motivoFinal = String(motivo || '').trim().toLowerCase().slice(0, 150);
 
-    if (!Number.isInteger(insumoId) || insumoId <= 0) return res.status(400).json({ error: 'Insumo no válido.' });
-    if (!Number.isInteger(cantidadNum) || cantidadNum <= 0) return res.status(400).json({ error: 'La cantidad debe ser un entero mayor que cero.' });
-    if (!['entrada', 'salida'].includes(tipoFinal)) return res.status(400).json({ error: 'El tipo debe ser entrada o salida.' });
-    if (!motivoFinal) return res.status(400).json({ error: 'El motivo es obligatorio.' });
+        if (!Number.isInteger(insumoId) || insumoId <= 0) return res.status(400).json({ error: 'Insumo no válido.' });
+        if (!Number.isInteger(cantidadNum) || cantidadNum <= 0) return res.status(400).json({ error: 'La cantidad debe ser un entero mayor que cero.' });
+        if (!['entrada', 'salida'].includes(tipoFinal)) return res.status(400).json({ error: 'El tipo debe ser entrada o salida.' });
+        if (!motivoFinal) return res.status(400).json({ error: 'El motivo es obligatorio.' });
 
-    db.get(
-        `SELECT inv.stock_actual, i.nombre FROM inventario inv INNER JOIN insumos i ON i.id = inv.insumo_id WHERE inv.insumo_id = ?`,
-        [insumoId],
-        (err, inventario) => {
-            if (err) return res.status(500).json({ error: err.message });
-            if (!inventario) return res.status(404).json({ error: 'No existe inventario para ese insumo.' });
+        // Transacción en cola: no se cruza con una venta que esté descontando insumos
+        const resultado = await ejecutarTransaccionTienda(async () => {
+            const inventario = await dbGetSCM(
+                `SELECT inv.stock_actual, i.nombre FROM inventario inv INNER JOIN insumos i ON i.id = inv.insumo_id WHERE inv.insumo_id = ?`,
+                [insumoId]
+            );
 
-            const nuevoStock = tipoFinal === 'entrada'
-                ? Number(inventario.stock_actual) + cantidadNum
-                : Number(inventario.stock_actual) - cantidadNum;
+            if (!inventario) throw errorTienda(404, 'No existe inventario para ese insumo.');
 
-            if (nuevoStock < 0) return res.status(400).json({ error: 'No hay porciones suficientes para registrar la salida.' });
-
-            db.run('BEGIN TRANSACTION', (errBegin) => {
-                if (errBegin) return res.status(500).json({ error: errBegin.message });
-
-                db.run(
-                    `UPDATE inventario SET stock_actual = ?, fecha_actualizacion = CURRENT_TIMESTAMP WHERE insumo_id = ?`,
-                    [nuevoStock, insumoId],
-                    (errUpdate) => {
-                        if (errUpdate) {
-                            db.run('ROLLBACK');
-                            return res.status(500).json({ error: errUpdate.message });
-                        }
-
-                        db.run(
-                            `INSERT INTO movimientos_inventario (producto_id, insumo_id, tipo, cantidad, motivo, usuario_id) VALUES (?, ?, ?, ?, ?, ?)`,
-                            [producto_id ? Number(producto_id) : null, insumoId, tipoFinal, cantidadNum, motivoFinal, usuario_id || null],
-                            function(errMov) {
-                                if (errMov) {
-                                    db.run('ROLLBACK');
-                                    return res.status(500).json({ error: errMov.message });
-                                }
-
-                                db.run('COMMIT', (errCommit) => {
-                                    if (errCommit) return res.status(500).json({ error: errCommit.message });
-
-                                    recalcularProductosPorInsumo(insumoId);
-                                    registrarActividad(
-                                        usuario_id,
-                                        'INVENTARIO',
-                                        'Inventario',
-                                        `Registró ${tipoFinal} de ${cantidadNum} porciones de ${inventario.nombre} por ${motivoFinal}`,
-                                        'insumo',
-                                        insumoId
-                                    );
-                                    if(tipoFinal==='salida'){
-                                        verificarReposicionAutomaticaPush(insumoId,usuario_id||null).then(resultado=>{
-                                            if(resultado.creado) console.log(`Pedido PUSH automático creado: #${resultado.pedido_id}`);
-                                        }).catch(error=>console.error('Error verificando PUSH automático:',error.message));
-                                    }
-                                    res.status(201).json({
-                                        mensaje: 'Movimiento registrado correctamente',
-                                        stock_anterior: Number(inventario.stock_actual),
-                                        stock_actual: nuevoStock,
-                                        movimiento_id: this.lastID
-                                    });
-                                });
-                            }
-                        );
-                    }
+            // Actualización relativa y condicionada: nunca deja el stock en negativo
+            const actualizacion = tipoFinal === 'entrada'
+                ? await dbRunSCM(
+                    `UPDATE inventario SET stock_actual = stock_actual + ?, fecha_actualizacion = CURRENT_TIMESTAMP WHERE insumo_id = ?`,
+                    [cantidadNum, insumoId]
+                )
+                : await dbRunSCM(
+                    `UPDATE inventario SET stock_actual = stock_actual - ?, fecha_actualizacion = CURRENT_TIMESTAMP WHERE insumo_id = ? AND stock_actual >= ?`,
+                    [cantidadNum, insumoId, cantidadNum]
                 );
-            });
+
+            if (actualizacion.changes !== 1) {
+                throw errorTienda(400, 'No hay porciones suficientes para registrar la salida.');
+            }
+
+            const movimiento = await dbRunSCM(
+                `INSERT INTO movimientos_inventario (producto_id, insumo_id, tipo, cantidad, motivo, usuario_id) VALUES (?, ?, ?, ?, ?, ?)`,
+                [producto_id ? Number(producto_id) : null, insumoId, tipoFinal, cantidadNum, motivoFinal, usuario_id || null]
+            );
+
+            const final = await dbGetSCM('SELECT stock_actual FROM inventario WHERE insumo_id = ?', [insumoId]);
+
+            return {
+                nombre: inventario.nombre,
+                stock_anterior: Number(inventario.stock_actual),
+                stock_actual: Number(final.stock_actual),
+                movimiento_id: movimiento.lastID
+            };
+        });
+
+        recalcularProductosPorInsumo(insumoId);
+        registrarActividad(
+            usuario_id,
+            'INVENTARIO',
+            'Inventario',
+            `Registró ${tipoFinal} de ${cantidadNum} porciones de ${resultado.nombre} por ${motivoFinal}`,
+            'insumo',
+            insumoId
+        );
+
+        if (tipoFinal === 'salida') {
+            verificarReposicionAutomaticaPush(insumoId, usuario_id || null).then(push => {
+                if (push && push.creado) console.log(`Pedido PUSH automático creado: #${push.pedido_id}`);
+            }).catch(error => console.error('Error verificando PUSH automático:', error.message));
         }
-    );
+
+        res.status(201).json({
+            mensaje: 'Movimiento registrado correctamente',
+            stock_anterior: resultado.stock_anterior,
+            stock_actual: resultado.stock_actual,
+            movimiento_id: resultado.movimiento_id
+        });
+    } catch (error) {
+        responderErrorTienda(res, error, 'No se pudo registrar el movimiento.');
+    }
 });
 
 app.get('/api/inventario/movimientos', (req, res) => {
@@ -3436,8 +4584,162 @@ function estadoEfectivoPromocionTienda(promocion, hoy = fechaHoyTienda()) {
     return 'vigente';
 }
 
+// ------------------------------------------------------------
+// REGLAS DE USO DE CUPONES
+// - Días de la semana en que el cupón es válido (ej. solo viernes)
+// - Límite de usos por cliente en total (ej. un solo uso de por vida)
+// - Límite de usos por cliente en un periodo: día, semana (lunes a domingo) o mes
+// Los usos se registran en promocion_usos al pagar. Si el pedido se cancela
+// o el pago se rechaza, ese uso deja de contar automáticamente.
+// ------------------------------------------------------------
+const NOMBRES_DIAS_TIENDA = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
+const NOMBRES_MESES_TIENDA = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+const PERIODOS_LIMITE_TIENDA = ['dia', 'semana', 'mes'];
+const ETIQUETAS_PERIODO_TIENDA = { dia: 'día', semana: 'semana', mes: 'mes' };
+
+function ahoraTienda() {
+    return new Date();
+}
+
+function parsearDiasSemanaTienda(valor) {
+    if (valor === undefined || valor === null || valor === '') return [];
+
+    const lista = Array.isArray(valor) ? valor : String(valor).split(',');
+
+    return [...new Set(lista.map(dia => Number(String(dia).trim())))].sort((a, b) => a - b);
+}
+
+function pluralDiaTienda(nombre) {
+    return nombre.endsWith('s') ? nombre : `${nombre}s`;
+}
+
+// Devuelve "de lunes a jueves", "los viernes", "los sábados y domingos"... o null si aplica todos los días
+function textoDiasTienda(dias) {
+    if (!dias.length || dias.length === 7) return null;
+
+    const ordenados = [...dias].sort((a, b) => ((a + 6) % 7) - ((b + 6) % 7)); // la semana empieza en lunes
+    const posiciones = ordenados.map(dia => (dia + 6) % 7);
+    const consecutivos = posiciones.every((posicion, i) => i === 0 || posicion === posiciones[i - 1] + 1);
+    const nombres = ordenados.map(dia => NOMBRES_DIAS_TIENDA[dia]);
+
+    if (consecutivos && nombres.length >= 3) {
+        return `de ${nombres[0]} a ${nombres[nombres.length - 1]}`;
+    }
+
+    const plurales = nombres.map(pluralDiaTienda);
+
+    return plurales.length === 1
+        ? `los ${plurales[0]}`
+        : `los ${plurales.slice(0, -1).join(', ')} y ${plurales[plurales.length - 1]}`;
+}
+
+function inicioPeriodoTienda(periodo, fecha) {
+    const inicio = new Date(fecha.getFullYear(), fecha.getMonth(), fecha.getDate());
+
+    if (periodo === 'semana') inicio.setDate(inicio.getDate() - ((inicio.getDay() + 6) % 7)); // lunes
+    if (periodo === 'mes') inicio.setDate(1);
+
+    return inicio;
+}
+
+function textoReinicioPeriodoTienda(periodo, fecha) {
+    const siguiente = inicioPeriodoTienda(periodo, fecha);
+
+    if (periodo === 'dia') return 'mañana';
+    if (periodo === 'semana') siguiente.setDate(siguiente.getDate() + 7);
+    if (periodo === 'mes') siguiente.setMonth(siguiente.getMonth() + 1);
+
+    const fechaTexto = `${siguiente.getDate()} de ${NOMBRES_MESES_TIENDA[siguiente.getMonth()]}`;
+
+    return periodo === 'semana' ? `el lunes ${fechaTexto}` : `el ${fechaTexto}`;
+}
+
+function textoReglasPromocionTienda(promocion) {
+    const partes = [];
+    const dias = textoDiasTienda(parsearDiasSemanaTienda(promocion.dias_semana));
+
+    if (dias) partes.push(dias.charAt(0).toUpperCase() + dias.slice(1));
+
+    if (Number(promocion.limite_en_periodo) > 0 && promocion.limite_periodo) {
+        const veces = Number(promocion.limite_en_periodo);
+        partes.push(`${veces} ${veces === 1 ? 'uso' : 'usos'} por ${ETIQUETAS_PERIODO_TIENDA[promocion.limite_periodo]}`);
+    }
+
+    if (Number(promocion.limite_por_cliente) > 0) {
+        const veces = Number(promocion.limite_por_cliente);
+        partes.push(veces === 1 ? 'Un solo uso por cliente' : `Hasta ${veces} usos por cliente`);
+    }
+
+    if (Number(promocion.solo_registrados) === 1) partes.push('Solo usuarios registrados');
+
+    return partes.join(' · ');
+}
+
+function tieneLimitesPorClienteTienda(promocion) {
+    return Number(promocion.limite_por_cliente) > 0
+        || (Number(promocion.limite_en_periodo) > 0 && Boolean(promocion.limite_periodo));
+}
+
+async function contarUsosClienteTienda(promocionId, clienteId, desdeMs = null) {
+    const { total } = await dbGetSCM(
+        `SELECT COUNT(*) AS total
+         FROM promocion_usos u
+         INNER JOIN ordenes_empresariales o ON o.id = u.pedido_id
+         WHERE u.promocion_id = ? AND u.cliente_id = ? AND o.estado <> 'cancelado'
+         ${desdeMs === null ? '' : 'AND u.usado_en >= ?'}`,
+        desdeMs === null ? [promocionId, clienteId] : [promocionId, clienteId, desdeMs]
+    );
+
+    return total;
+}
+
+// null = se puede usar; si no, { status, mensaje } con el motivo
+async function motivoNoUsableTienda(promocion, { usuario, clienteId, ahora }) {
+    const dias = parsearDiasSemanaTienda(promocion.dias_semana);
+
+    if (dias.length && !dias.includes(ahora.getDay())) {
+        return { status: 409, mensaje: `Este cupón solo es válido ${textoDiasTienda(dias)}.` };
+    }
+
+    const necesitaCuenta = Number(promocion.solo_registrados) === 1 || tieneLimitesPorClienteTienda(promocion);
+
+    if (necesitaCuenta && (!usuario || !clienteId)) {
+        return { status: 401, mensaje: 'Inicia sesión para usar este cupón.' };
+    }
+
+    if (Number(promocion.limite_por_cliente) > 0) {
+        const limite = Number(promocion.limite_por_cliente);
+
+        if (await contarUsosClienteTienda(promocion.id, clienteId) >= limite) {
+            return {
+                status: 409,
+                mensaje: limite === 1
+                    ? 'Este cupón es de un solo uso y ya lo utilizaste.'
+                    : `Ya alcanzaste el límite de ${limite} usos de este cupón.`
+            };
+        }
+    }
+
+    if (Number(promocion.limite_en_periodo) > 0 && promocion.limite_periodo) {
+        const limite = Number(promocion.limite_en_periodo);
+        const desde = inicioPeriodoTienda(promocion.limite_periodo, ahora).getTime();
+
+        if (await contarUsosClienteTienda(promocion.id, clienteId, desde) >= limite) {
+            const cuando = { dia: 'hoy', semana: 'esta semana', mes: 'este mes' }[promocion.limite_periodo];
+
+            return {
+                status: 409,
+                mensaje: `${limite === 1 ? 'Ya usaste este cupón' : `Ya alcanzaste el límite de ${limite} usos de este cupón`} ${cuando}. Podrás usarlo de nuevo ${textoReinicioPeriodoTienda(promocion.limite_periodo, ahora)}.`
+            };
+        }
+    }
+
+    return null;
+}
+
 function presentarPromocionTienda(promocion) {
     const estadoEfectivo = estadoEfectivoPromocionTienda(promocion);
+    const dias = parsearDiasSemanaTienda(promocion.dias_semana);
 
     return {
         id: promocion.id,
@@ -3455,6 +4757,13 @@ function presentarPromocionTienda(promocion) {
         destacada: Number(promocion.destacada) === 1,
         fecha_inicio: promocion.fecha_inicio ? String(promocion.fecha_inicio).slice(0, 10) : null,
         fecha_fin: promocion.fecha_fin ? String(promocion.fecha_fin).slice(0, 10) : null,
+        dias_semana: dias,
+        dias_texto: textoDiasTienda(dias),
+        aplica_hoy: !dias.length || dias.includes(ahoraTienda().getDay()),
+        limite_por_cliente: Number(promocion.limite_por_cliente) > 0 ? Number(promocion.limite_por_cliente) : null,
+        limite_periodo: promocion.limite_periodo || null,
+        limite_en_periodo: Number(promocion.limite_en_periodo) > 0 ? Number(promocion.limite_en_periodo) : null,
+        reglas_texto: textoReglasPromocionTienda(promocion),
         estado: promocion.estado,
         estado_efectivo: estadoEfectivo,
         vigente: estadoEfectivo === 'vigente'
@@ -3497,6 +4806,8 @@ function mejorPromocionProductoTienda(producto, promocionesVigentes) {
     let mejor = null;
 
     for (const promocion of promocionesVigentes) {
+        if (promocion.aplica_hoy === false) continue; // hoy no está disponible: no se anuncia el precio rebajado
+
         const aplica =
             (promocion.aplica_a === 'producto' && Number(promocion.producto_id) === Number(producto.id)) ||
             (promocion.aplica_a === 'categoria' && Number(promocion.categoria_id) === Number(producto.categoria_id));
@@ -3533,10 +4844,21 @@ function validarFechaPromocionTienda(valor, etiqueta) {
     return texto;
 }
 
+function validarEnteroPositivoTienda(valor, etiqueta, maximo = 100) {
+    const numero = Number(valor);
+
+    if (!Number.isInteger(numero) || numero < 1 || numero > maximo) {
+        throw errorTienda(400, `${etiqueta} debe ser un número entero entre 1 y ${maximo}.`);
+    }
+
+    return numero;
+}
+
 async function validarDatosPromocionTienda(datos, existente = null) {
     const base = existente || {};
     const tomar = (campo, predeterminado) =>
         datos[campo] !== undefined ? datos[campo] : (base[campo] !== undefined ? base[campo] : predeterminado);
+    const vacio = valor => valor === undefined || valor === null || valor === '';
 
     const codigo = String(tomar('codigo', '')).trim().toUpperCase();
     const nombre = String(tomar('nombre', '')).trim();
@@ -3594,6 +4916,30 @@ async function validarDatosPromocionTienda(datos, existente = null) {
         throw errorTienda(400, 'La fecha de fin no puede ser anterior a la de inicio.');
     }
 
+    // ---- reglas de uso
+    const dias = parsearDiasSemanaTienda(tomar('dias_semana', null));
+    if (dias.some(dia => !Number.isInteger(dia) || dia < 0 || dia > 6)) {
+        throw errorTienda(400, 'Los días deben ir de 0 (domingo) a 6 (sábado).');
+    }
+    const diasGuardados = dias.length === 0 || dias.length === 7 ? null : dias.join(',');
+
+    const limitePorCliente = vacio(tomar('limite_por_cliente', null))
+        ? null
+        : validarEnteroPositivoTienda(tomar('limite_por_cliente', null), 'El límite de usos por cliente');
+
+    const periodoEntrada = vacio(tomar('limite_periodo', null)) ? null : String(tomar('limite_periodo', null)).trim();
+    const usosEnPeriodoEntrada = tomar('limite_en_periodo', null);
+
+    if ((periodoEntrada === null) !== vacio(usosEnPeriodoEntrada)) {
+        throw errorTienda(400, 'Para limitar por periodo indica el periodo y cuántos usos se permiten en él.');
+    }
+    if (periodoEntrada !== null && !PERIODOS_LIMITE_TIENDA.includes(periodoEntrada)) {
+        throw errorTienda(400, 'El periodo debe ser "dia", "semana" o "mes".');
+    }
+    const limiteEnPeriodo = periodoEntrada === null
+        ? null
+        : validarEnteroPositivoTienda(usosEnPeriodoEntrada, 'El número de usos por periodo');
+
     return {
         codigo,
         nombre,
@@ -3607,6 +4953,10 @@ async function validarDatosPromocionTienda(datos, existente = null) {
         destacada: Number(tomar('destacada', 0)) === 1 || tomar('destacada', 0) === true ? 1 : 0,
         fecha_inicio: fechaInicio,
         fecha_fin: fechaFin,
+        dias_semana: diasGuardados,
+        limite_por_cliente: limitePorCliente,
+        limite_periodo: periodoEntrada,
+        limite_en_periodo: limiteEnPeriodo,
         estado
     };
 }
@@ -3638,6 +4988,25 @@ app.get('/api/promociones', async (req, res) => {
             promociones = promociones.filter(p => p.vigente);
         }
 
+        // Si quien consulta es un cliente con sesión, se indica qué cupones puede usar ahora
+        const sesion = verTodas ? null : await obtenerUsuarioSesion(req);
+
+        if (sesion && sesion.rol === 'cliente') {
+            const cliente = await dbGetSCM('SELECT id FROM clientes WHERE usuario_id = ?', [sesion.id]);
+            const ahora = ahoraTienda();
+
+            for (const promocion of promociones) {
+                const filaOriginal = filas.find(fila => fila.id === promocion.id);
+                const motivo = await motivoNoUsableTienda(filaOriginal, {
+                    usuario: sesion,
+                    clienteId: cliente ? cliente.id : null,
+                    ahora
+                });
+
+                promocion.para_ti = { disponible: !motivo, motivo: motivo ? motivo.mensaje : null };
+            }
+        }
+
         res.json({ mensaje: 'Éxito', total: promociones.length, data: promociones });
     } catch (error) {
         responderErrorTienda(res, error, 'No se pudieron consultar las promociones.');
@@ -3655,12 +5024,15 @@ app.post('/api/promociones', async (req, res) => {
         const resultado = await dbRunSCM(
             `INSERT INTO promociones
                 (codigo, nombre, descripcion, tipo_descuento, valor, aplica_a, categoria_id,
-                 producto_id, solo_registrados, destacada, fecha_inicio, fecha_fin, estado)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                 producto_id, solo_registrados, destacada, fecha_inicio, fecha_fin,
+                 dias_semana, limite_por_cliente, limite_periodo, limite_en_periodo, estado)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
                 datos.codigo, datos.nombre, datos.descripcion, datos.tipo_descuento, datos.valor,
                 datos.aplica_a, datos.categoria_id, datos.producto_id, datos.solo_registrados,
-                datos.destacada, datos.fecha_inicio, datos.fecha_fin, datos.estado
+                datos.destacada, datos.fecha_inicio, datos.fecha_fin,
+                datos.dias_semana, datos.limite_por_cliente, datos.limite_periodo, datos.limite_en_periodo,
+                datos.estado
             ]
         );
 
@@ -3691,12 +5063,16 @@ app.put('/api/promociones/:id', async (req, res) => {
             `UPDATE promociones
              SET codigo = ?, nombre = ?, descripcion = ?, tipo_descuento = ?, valor = ?,
                  aplica_a = ?, categoria_id = ?, producto_id = ?, solo_registrados = ?,
-                 destacada = ?, fecha_inicio = ?, fecha_fin = ?, estado = ?
+                 destacada = ?, fecha_inicio = ?, fecha_fin = ?,
+                 dias_semana = ?, limite_por_cliente = ?, limite_periodo = ?, limite_en_periodo = ?,
+                 estado = ?
              WHERE id = ?`,
             [
                 datos.codigo, datos.nombre, datos.descripcion, datos.tipo_descuento, datos.valor,
                 datos.aplica_a, datos.categoria_id, datos.producto_id, datos.solo_registrados,
-                datos.destacada, datos.fecha_inicio, datos.fecha_fin, datos.estado, existente.id
+                datos.destacada, datos.fecha_inicio, datos.fecha_fin,
+                datos.dias_semana, datos.limite_por_cliente, datos.limite_periodo, datos.limite_en_periodo,
+                datos.estado, existente.id
             ]
         );
 
@@ -3818,7 +5194,7 @@ app.put('/api/impuestos/:id', async (req, res) => {
 // COTIZADOR: subtotal → descuento → impuestos → propina → total
 // Ejemplo: subtotal 1000, IVA 16% → total 1160
 // ------------------------------------------------------------
-async function evaluarPromocionTienda(codigo, lineas, usuario) {
+async function evaluarPromocionTienda(codigo, lineas, usuario, clienteId = null) {
     const promocion = await dbGetSCM('SELECT * FROM promociones WHERE codigo = ?', [codigo]);
 
     if (!promocion) {
@@ -3831,9 +5207,9 @@ async function evaluarPromocionTienda(codigo, lineas, usuario) {
     if (estadoEfectivo === 'programada') throw errorTienda(409, 'Este cupón todavía no está vigente.');
     if (estadoEfectivo === 'expirada') throw errorTienda(409, 'Este cupón ya expiró.');
 
-    if (Number(promocion.solo_registrados) === 1 && !usuario) {
-        throw errorTienda(401, 'Inicia sesión para usar este cupón.');
-    }
+    // Días de la semana, cuenta obligatoria y límites de uso por cliente
+    const motivo = await motivoNoUsableTienda(promocion, { usuario, clienteId, ahora: ahoraTienda() });
+    if (motivo) throw errorTienda(motivo.status, motivo.mensaje);
 
     let lineasElegibles = lineas;
 
@@ -3873,7 +5249,7 @@ async function evaluarPromocionTienda(codigo, lineas, usuario) {
     };
 }
 
-async function calcularTotalesTienda({ items, codigo, propinaPorcentaje, usuario }) {
+async function calcularTotalesTienda({ items, codigo, propinaPorcentaje, usuario, clienteId = null }) {
     const lineas = (items || []).map(item => ({
         producto_id: item.producto_id,
         nombre: item.nombre,
@@ -3894,7 +5270,7 @@ async function calcularTotalesTienda({ items, codigo, propinaPorcentaje, usuario
             cuponError = 'Agrega productos a tu carrito para usar un cupón.';
         } else {
             try {
-                ({ promocion, descuento } = await evaluarPromocionTienda(codigoNormalizado, lineas, usuario));
+                ({ promocion, descuento } = await evaluarPromocionTienda(codigoNormalizado, lineas, usuario, clienteId));
             } catch (error) {
                 if (!error.status) throw error;
                 cuponError = error.message;
@@ -3972,9 +5348,11 @@ app.post('/api/carrito/cotizar', async (req, res) => {
     try {
         const usuario = await obtenerUsuarioSesion(req);
         let items;
+        let clienteId = null;
 
         if (usuario) {
             const { cliente } = await clienteDeSesionTienda(req);
+            clienteId = cliente.id;
             const carrito = await obtenerCarritoActivoTienda(cliente.id);
             const detalle = await construirRespuestaCarritoTienda(carrito);
 
@@ -3992,7 +5370,8 @@ app.post('/api/carrito/cotizar', async (req, res) => {
             items,
             codigo: req.body?.codigo,
             propinaPorcentaje: req.body?.propina,
-            usuario
+            usuario,
+            clienteId
         });
 
         res.json({ mensaje: 'Éxito', ...cotizacion });
@@ -4461,6 +5840,72 @@ app.get('/api/tienda/checkout', async (req, res) => {
     }
 });
 
+// ------------------------------------------------------------
+// VALIDACIÓN DE INSUMOS DEL PEDIDO (antes de cobrar)
+// Suma lo que requieren TODAS las líneas del pedido por insumo.
+// Así dos productos que comparten un insumo (p. ej. leche) no
+// pasan la validación por separado y fallan después del cobro.
+// ------------------------------------------------------------
+async function validarInsumosPedidoTienda(lineas) {
+    const cantidadesPorProducto = new Map();
+
+    for (const linea of lineas) {
+        const productoId = Number(linea.producto_id);
+        const actual = cantidadesPorProducto.get(productoId) || { nombre: linea.nombre, cantidad: 0 };
+        actual.cantidad += Number(linea.cantidad || 0);
+        cantidadesPorProducto.set(productoId, actual);
+    }
+
+    const requeridos = new Map();
+    const problemas = [];
+
+    for (const [productoId, { nombre, cantidad }] of cantidadesPorProducto) {
+        const receta = await dbAllSCM(
+            `SELECT pi.insumo_id, pi.porciones_requeridas, i.nombre AS insumo_nombre, i.estado AS insumo_estado,
+                    COALESCE(inv.stock_actual, 0) AS stock_actual
+             FROM producto_insumo pi
+             INNER JOIN insumos i ON i.id = pi.insumo_id
+             LEFT JOIN inventario inv ON inv.insumo_id = pi.insumo_id
+             WHERE pi.producto_id = ?`,
+            [productoId]
+        );
+
+        if (!receta.length) {
+            problemas.push(`${nombre} no está disponible por ahora.`);
+            continue;
+        }
+
+        for (const ingrediente of receta) {
+            if (ingrediente.insumo_estado !== 'activo') {
+                problemas.push(`${nombre} no está disponible por ahora.`);
+                continue;
+            }
+
+            const registro = requeridos.get(ingrediente.insumo_id) || {
+                nombre: ingrediente.insumo_nombre,
+                stock: Number(ingrediente.stock_actual || 0),
+                necesario: 0,
+                productos: new Set()
+            };
+
+            registro.necesario += Number(ingrediente.porciones_requeridas || 0) * cantidad;
+            registro.productos.add(nombre);
+            requeridos.set(ingrediente.insumo_id, registro);
+        }
+    }
+
+    for (const registro of requeridos.values()) {
+        if (registro.necesario > registro.stock) {
+            problemas.push(
+                `No alcanzan los insumos para ${[...registro.productos].join(', ')} ` +
+                `(${registro.nombre}: se necesitan ${registro.necesario} porciones y hay ${registro.stock}). Reduce la cantidad.`
+            );
+        }
+    }
+
+    return [...new Set(problemas)];
+}
+
 async function procesarCompraTienda({ usuario, cliente, datos }) {
     const metodo = String(datos.metodo_pago || '').trim();
 
@@ -4534,6 +5979,13 @@ async function procesarCompraTienda({ usuario, cliente, datos }) {
         throw errorTienda(409, `Revisa tu pedido: ${[...new Set(problemas)].join(' ')}`);
     }
 
+    // ---- 2b. Validar insumos acumulados de todo el carrito (recetas + inventario real)
+    const problemasInsumos = await validarInsumosPedidoTienda(detalleCarrito.items);
+
+    if (problemasInsumos.length) {
+        throw errorTienda(409, `Revisa tu pedido: ${problemasInsumos.join(' ')}`);
+    }
+
     if (preciosCambiaron) {
         throw errorTienda(409, 'Actualizamos algunos precios de tu carrito. Revisa el nuevo total antes de pagar.');
     }
@@ -4548,7 +6000,8 @@ async function procesarCompraTienda({ usuario, cliente, datos }) {
         })),
         codigo: datos.codigo,
         propinaPorcentaje: datos.propina,
-        usuario
+        usuario,
+        clienteId: cliente.id
     });
 
     if (String(datos.codigo || '').trim() && cotizacion.cupon_error) {
@@ -4605,6 +6058,14 @@ async function procesarCompraTienda({ usuario, cliente, datos }) {
         );
         ordenId = orden.lastID;
         const folio = folioPedidoTienda(ordenId);
+
+        // El cupón queda registrado como usado por este cliente (cuenta para sus límites)
+        if (cotizacion.promocion) {
+            await dbRunSCM(
+                'INSERT INTO promocion_usos (promocion_id, cliente_id, pedido_id, usado_en) VALUES (?, ?, ?, ?)',
+                [cotizacion.promocion.id, cliente.id, ordenId, Date.now()]
+            );
+        }
 
         for (const item of detalleCarrito.items) {
             await dbRunSCM(
@@ -4671,10 +6132,10 @@ async function procesarCompraTienda({ usuario, cliente, datos }) {
             try { await dbRunSCM('ROLLBACK'); } catch (errorRollback) { console.error('Error ejecutando ROLLBACK:', errorRollback); }
         }
 
-        // Fallas del ERP (existencias, receta, insumo inactivo): no se cobró nada
+        // Fallas del ERP (existencias, receta, insumo inactivo): se hizo ROLLBACK, no se cobró nada
         if (error.status === 409) {
             console.warn(`Checkout cancelado para ${usuario.correo}: ${error.message}`);
-            throw errorTienda(409, 'Un producto de tu pedido ya no tiene existencias suficientes. No se realizó ningún cargo; revisa tu carrito.');
+            throw errorTienda(409, `${error.message} No se realizó ningún cargo; revisa tu carrito.`);
         }
 
         throw error;
@@ -4732,6 +6193,22 @@ app.post('/api/pagos/procesar', async (req, res) => {
         const resultado = await ejecutarExclusivoTienda(
             () => procesarCompraTienda({ usuario, cliente, datos: req.body || {} })
         );
+
+        const pedido = resultado.pedido;
+        const pagado = resultado.pago.estado === 'aprobado';
+
+        enviarCorreoEnSegundoPlano({
+            para: cliente.correo,
+            tipo: 'pedido_confirmacion',
+            asunto: `Pedido ${pedido.folio} ${pagado ? 'confirmado' : 'registrado'} · Casa Barro`,
+            titulo: pagado ? '¡Gracias por tu compra!' : 'Recibimos tu pedido',
+            parrafos: [
+                `Hola, ${String(cliente.nombre).split(' ')[0]}. Tu pedido ${pedido.folio} por ${dineroMensajeTienda(pedido.total)} ${pagado ? 'fue pagado y ya está en preparación' : 'quedó registrado y se confirmará cuando recibamos tu transferencia'}.`,
+                `Método de pago: ${resultado.pago.metodo_pago}. Entrega: ${pedido.tipo_entrega === 'domicilio' ? `a domicilio (${pedido.direccion_entrega})` : 'recoger en sucursal'}.`,
+                `Subtotal: ${dineroMensajeTienda(pedido.subtotal)} · Descuento: ${dineroMensajeTienda(pedido.descuento)} · Impuestos: ${dineroMensajeTienda(pedido.total_impuestos)} · Propina: ${dineroMensajeTienda(pedido.propina)}`
+            ],
+            boton: { texto: 'Ver mis pedidos', url: `${URL_PUBLICA_APP}/perfil.html` }
+        });
 
         res.status(201).json(resultado);
     } catch (error) {
@@ -4827,6 +6304,29 @@ app.get('/api/pagos/:id', async (req, res) => {
     }
 });
 
+// Aviso por correo al cliente cuando el personal confirma o rechaza su transferencia
+async function notificarPagoClienteTienda(pago, aprobado, motivo = null) {
+    try {
+        const cliente = await dbGetSCM('SELECT nombre, correo FROM clientes WHERE id = ?', [pago.cliente_id]);
+        if (!cliente) return;
+
+        const folio = folioPedidoTienda(pago.pedido_id);
+
+        enviarCorreoEnSegundoPlano({
+            para: cliente.correo,
+            tipo: aprobado ? 'pago_confirmado' : 'pago_rechazado',
+            asunto: aprobado ? `Pago recibido · Pedido ${folio}` : `Pago no recibido · Pedido ${folio}`,
+            titulo: aprobado ? 'Confirmamos tu pago' : 'No pudimos confirmar tu pago',
+            parrafos: aprobado
+                ? [`Hola, ${String(cliente.nombre).split(' ')[0]}. Recibimos tu transferencia de ${dineroMensajeTienda(pago.monto)}.`, `Tu pedido ${folio} ya está en preparación.`]
+                : [`Hola, ${String(cliente.nombre).split(' ')[0]}. No pudimos confirmar la transferencia de tu pedido ${folio}, por lo que fue cancelado.`, `Motivo: ${motivo || 'No se recibió la transferencia.'}`, 'Si crees que es un error, contáctanos desde tu perfil.'],
+            boton: { texto: 'Ver mis pedidos', url: `${URL_PUBLICA_APP}/perfil.html` }
+        });
+    } catch (error) {
+        console.warn('No se pudo preparar el aviso de pago:', error.message);
+    }
+}
+
 async function cargarPagoPendienteTienda(id) {
     const fila = await dbGetSCM(
         `SELECT pg.*, o.cliente_id, o.estado AS estado_orden, o.inventario_aplicado
@@ -4885,6 +6385,7 @@ app.put('/api/pagos/:id/confirmar', async (req, res) => {
         });
 
         registrarActividad(personal.id, 'PAGO', 'TIENDA', `Confirmó la transferencia del pedido ${folioPedidoTienda(resultado.pedido_id)}`, 'orden', resultado.pedido_id);
+        notificarPagoClienteTienda(resultado, true);
 
         res.json({ mensaje: 'Pago confirmado. El pedido pasó a preparación.', pedido_id: resultado.pedido_id });
     } catch (error) {
@@ -4931,6 +6432,7 @@ app.put('/api/pagos/:id/rechazar', async (req, res) => {
         });
 
         registrarActividad(personal.id, 'PAGO', 'TIENDA', `Rechazó la transferencia del pedido ${folioPedidoTienda(pago.pedido_id)}`, 'orden', pago.pedido_id);
+        notificarPagoClienteTienda(pago, false, motivo);
 
         res.json({ mensaje: 'Pago rechazado. El pedido fue cancelado.', pedido_id: pago.pedido_id });
     } catch (error) {
@@ -5068,7 +6570,7 @@ const ETIQUETAS_TICKET_TIENDA = {
     respondido: 'Respondido',
     cerrado: 'Cerrado'
 };
-const ROLES_ATENCION_TIENDA = ['admin', 'vendedor'];
+const ROLES_ATENCION_TIENDA = ['admin', 'vendedor', 'soporte'];
 const MAX_TICKETS_ACTIVOS_TIENDA = 10;
 
 function folioTicketTienda(id) {
@@ -5168,6 +6670,8 @@ app.post('/api/atencion/ticket', async (req, res) => {
         const asunto = String(req.body?.asunto || '').trim();
         const mensaje = String(req.body?.mensaje || '').trim();
 
+        await verificarCaptchaTienda(req);
+
         if (asunto.length < 3 || asunto.length > 100) {
             throw errorTienda(400, 'El asunto debe tener entre 3 y 100 caracteres.');
         }
@@ -5213,6 +6717,30 @@ app.post('/api/atencion/ticket', async (req, res) => {
         registrarActividad(usuario.id, 'ALTA', 'ATENCIÓN', `Abrió el ticket ${folioTicketTienda(ticketId)}: ${asunto}`, 'ticket', ticketId);
 
         const fila = await dbGetSCM(`${SQL_TICKETS_TIENDA} WHERE t.id = ?`, [ticketId]);
+        const folioTicket = folioTicketTienda(ticketId);
+
+        enviarCorreoEnSegundoPlano({
+            para: cliente.correo,
+            tipo: 'ticket_recibido',
+            asunto: `Recibimos tu mensaje · ${folioTicket}`,
+            titulo: 'Tu solicitud de soporte fue registrada',
+            parrafos: [
+                `Hola, ${String(cliente.nombre).split(' ')[0]}. Registramos tu ticket ${folioTicket}: "${asunto}".`,
+                'Nuestro equipo de soporte te responderá lo antes posible; también verás la respuesta en tu perfil.'
+            ],
+            boton: { texto: 'Ver mis tickets', url: `${URL_PUBLICA_APP}/perfil.html` }
+        });
+
+        if (CONFIG_CORREO.correoSoporte) {
+            enviarCorreoEnSegundoPlano({
+                para: CONFIG_CORREO.correoSoporte,
+                tipo: 'ticket_nuevo_soporte',
+                asunto: `Nuevo ticket ${folioTicket}: ${asunto}`,
+                titulo: `Nuevo ticket ${folioTicket}`,
+                parrafos: [`Cliente: ${cliente.nombre} (${cliente.correo})`, `Asunto: ${asunto}`, `Mensaje:\n${mensaje}`],
+                boton: { texto: 'Abrir panel de soporte', url: `${URL_PUBLICA_APP}/admin-tickets.html` }
+            });
+        }
 
         res.status(201).json({
             mensaje: 'Recibimos tu mensaje. Te responderemos lo antes posible.',
@@ -5329,8 +6857,29 @@ app.put('/api/atencion/ticket/:id/respuesta', async (req, res) => {
         registrarActividad(personal.id, 'RESPUESTA', 'ATENCIÓN', `Respondió el ticket ${folioTicketTienda(ticket.id)}`, 'ticket', ticket.id);
 
         const actualizado = await dbGetSCM(`${SQL_TICKETS_TIENDA} WHERE t.id = ?`, [ticketId]);
+        const folioTicket = folioTicketTienda(ticketId);
 
-        res.json({ mensaje: 'Respuesta enviada al cliente.', data: presentarTicketTienda(actualizado, { conCliente: true }) });
+        // La respuesta llega también por correo; si el envío falla, la respuesta ya quedó guardada
+        const envio = await enviarCorreoCasaBarro({
+            para: actualizado.cliente_correo,
+            tipo: 'ticket_respuesta',
+            asunto: `Respuesta a tu ticket ${folioTicket} · Casa Barro`,
+            titulo: `Respondimos tu ticket ${folioTicket}`,
+            parrafos: [
+                `Hola, ${String(actualizado.cliente_nombre).split(' ')[0]}. Sobre tu mensaje "${actualizado.asunto}", ${personal.nombre} te respondió:`,
+                respuesta,
+                cerrar ? 'Marcamos el ticket como cerrado. Si necesitas algo más, abre uno nuevo desde tu perfil.' : 'Si necesitas algo más, contáctanos desde tu perfil.'
+            ],
+            boton: { texto: 'Ver mi ticket', url: `${URL_PUBLICA_APP}/perfil.html` }
+        });
+
+        res.json({
+            mensaje: envio.enviado
+                ? 'Respuesta enviada al cliente (también por correo).'
+                : 'Respuesta guardada. El cliente la verá en su perfil (el correo no se pudo enviar).',
+            correo_enviado: envio.enviado,
+            data: presentarTicketTienda(actualizado, { conCliente: true })
+        });
     } catch (error) {
         responderErrorTienda(res, error, 'No se pudo responder el ticket.');
     }
@@ -5990,7 +7539,7 @@ app.put('/api/scm/pedidos/:id/enviar', async (req, res) => {
 });
 
 // -------------------- RECIBIR PEDIDO --------------------
-app.put('/api/scm/pedidos/:id/recibir', async (req, res) => {
+app.put('/api/scm/pedidos/:id/recibir', rutaExclusivaTienda(async (req, res) => {
     try {
         const pedidoId = enteroPositivoSCM(req.params.id);
         const cantidadRecibida = enteroPositivoSCM(req.body?.cantidad_recibida);
@@ -6096,7 +7645,7 @@ app.put('/api/scm/pedidos/:id/recibir', async (req, res) => {
     } catch (error) {
         res.status(500).json({ error: error.message });
     }
-});
+}));
 
 // -------------------- CANCELAR PEDIDO --------------------
 app.put('/api/scm/pedidos/:id/cancelar', async (req, res) => {
@@ -6792,7 +8341,7 @@ app.get('/api/ordenes/:id',async(req,res)=>{
 // POST /api/ordenes
 // ============================================================
 
-app.post('/api/ordenes',async(req,res)=>{
+app.post('/api/ordenes',rutaExclusivaTienda(async(req,res)=>{
     let transaccion=false;
 
     try{
@@ -7046,14 +8595,14 @@ app.post('/api/ordenes',async(req,res)=>{
             error:'No se pudo registrar la orden.'
         });
     }
-});
+}));
 
 
 // ============================================================
 // PUT /api/ordenes/:id/estado
 // ============================================================
 
-app.put('/api/ordenes/:id/estado',async(req,res)=>{
+app.put('/api/ordenes/:id/estado',rutaExclusivaTienda(async(req,res)=>{
     try{
         const ordenId=
             enteroPositivoERP(req.params.id);
@@ -7135,14 +8684,33 @@ app.put('/api/ordenes/:id/estado',async(req,res)=>{
             });
         }
 
-        await dbRunSCM(`
+        // Condicionado al estado leído: si otra operación (p. ej. el procesamiento
+        // que descuenta insumos) cambió la orden mientras tanto, no se pisa.
+        const cambio=await dbRunSCM(`
             UPDATE ordenes_empresariales
             SET estado=?
-            WHERE id=?
+            WHERE id=? AND estado=?
         `,[
             nuevoEstado,
-            ordenId
+            ordenId,
+            orden.estado
         ]);
+
+        if(cambio.changes!==1){
+            return res.status(409).json({
+                error:'La orden cambió mientras la actualizabas. Recarga e intenta de nuevo.'
+            });
+        }
+
+        // Si se cancela un pedido de tienda con transferencia aún sin confirmar,
+        // el pago pendiente queda rechazado (nunca se descontaron insumos).
+        if(nuevoEstado==='cancelado'){
+            await dbRunSCM(`
+                UPDATE pagos
+                SET estado='rechazado'
+                WHERE pedido_id=? AND estado='pendiente'
+            `,[ordenId]);
+        }
 
         await dbRunSCM(`
             INSERT INTO procesos_erp(
@@ -7191,7 +8759,7 @@ app.put('/api/ordenes/:id/estado',async(req,res)=>{
             error:'No se pudo actualizar el estado.'
         });
     }
-});
+}));
 
 
 // ============================================================
@@ -7780,13 +9348,13 @@ async function procesarOrdenERPBackend(req,res){
 
 app.post(
     '/api/ordenes/:id/procesar',
-    procesarOrdenERPBackend
+    rutaExclusivaTienda(procesarOrdenERPBackend)
 );
 
 // Alias compatible con la especificación académica.
 app.post(
     '/api/ordenes/procesar',
-    procesarOrdenERPBackend
+    rutaExclusivaTienda(procesarOrdenERPBackend)
 );
 
 

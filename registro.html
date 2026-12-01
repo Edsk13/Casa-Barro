@@ -19,8 +19,11 @@
             <form class="auth-form" id="form-registro">
                 <input type="text" placeholder="Nombre completo" required>
                 <input type="email" placeholder="Correo electrónico" required>
-                <input type="password" placeholder="Contraseña" required>
+                <input type="password" placeholder="Contraseña" required minlength="8" autocomplete="new-password">
+                <small class="auth-ayuda">Mínimo 8 caracteres, con letras y números.</small>
                 <input type="text" id="reg-empresa" placeholder="Empresa (Requerido para publicar en subastas)">
+
+                <div id="captcha-registro" class="captcha-contenedor"></div>
 
                 <button type="submit" class="auth-btn">Registrarme</button>
             </form>

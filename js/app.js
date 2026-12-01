@@ -61,14 +61,14 @@ window.fetch = function(recurso, opciones = {}) {
     return fetchCasaBarroOriginal(recurso, config);
 };
 
-const ROLES_UI_CASA_BARRO = ['admin', 'vendedor', 'logistica'];
+const ROLES_UI_CASA_BARRO = ['admin', 'vendedor', 'logistica', 'soporte'];
 
 const PAGINAS_POR_ROL_CASA_BARRO = {
-    'admin.html': ['admin', 'vendedor', 'logistica'],
+    'admin.html': ['admin', 'vendedor', 'logistica', 'soporte'],
 
     'admin-crm-resumen.html': ['admin', 'vendedor'],
     'admin-clientes.html': ['admin', 'vendedor'],
-    'admin-tickets.html': ['admin', 'vendedor'],
+    'admin-tickets.html': ['admin', 'vendedor', 'soporte'],
     'admin-promociones.html': ['admin', 'vendedor'],
     'admin-monedero.html': ['admin', 'vendedor'],
     'admin-scm-resumen.html': ['admin', 'logistica'],
@@ -86,8 +86,8 @@ const PAGINAS_POR_ROL_CASA_BARRO = {
     'admin-personal.html': ['admin'],
     'admin-reportes.html': ['admin'],
     'admin-roles.html': ['admin'],
-    'admin-actividad.html': ['admin', 'vendedor', 'logistica'],
-    'admin-configuracion.html': ['admin', 'vendedor', 'logistica']
+    'admin-actividad.html': ['admin', 'vendedor', 'logistica', 'soporte'],
+    'admin-configuracion.html': ['admin', 'vendedor', 'logistica', 'soporte']
 };
 
 function usuarioCasaBarroActual() {
@@ -107,7 +107,9 @@ function etiquetaRolCasaBarro(rol) {
             ? 'Ventas'
             : rol === 'logistica'
                 ? 'Logística'
-                : 'Cliente';
+                : rol === 'soporte'
+                    ? 'Soporte'
+                    : 'Cliente';
 }
 
 function rolPermitidoCasaBarro(roles, rol) {
@@ -484,8 +486,10 @@ async function obtenerPromocionesVigentesTienda() {
 }
 
 function pintarBannerPromocionesTienda(contenedor, promociones) {
-    const destacadas = promociones.filter(p => p.destacada);
-    const lista = (destacadas.length ? destacadas : promociones).slice(0, 4);
+    // Solo se anuncian los cupones que se pueden usar hoy (ej. el de los viernes, solo los viernes)
+    const deHoy = promociones.filter(p => p.aplica_hoy !== false);
+    const destacadas = deHoy.filter(p => p.destacada);
+    const lista = (destacadas.length ? destacadas : deHoy).slice(0, 4);
 
     if (!lista.length) {
         contenedor.innerHTML = '';
@@ -501,7 +505,7 @@ function pintarBannerPromocionesTienda(contenedor, promociones) {
                         <span class="promo-banner-valor">${escaparHtmlSCM(textoDescuentoTienda(promo))}</span>
                         <div>
                             <strong>${escaparHtmlSCM(promo.nombre)}</strong>
-                            <small>${escaparHtmlSCM(textoAlcancePromocionTienda(promo))} · Código
+                            <small>${escaparHtmlSCM(textoAlcancePromocionTienda(promo))}${promo.reglas_texto ? ' · ' + escaparHtmlSCM(promo.reglas_texto) : ''} · Código
                                 <button type="button" class="promo-banner-codigo" data-codigo="${escaparHtmlSCM(promo.codigo)}">${escaparHtmlSCM(promo.codigo)}</button>
                             </small>
                         </div>
@@ -566,17 +570,38 @@ window.cargarPromocionesPublicas = async function () {
 
     if (!generales || !registrados) return;
 
-    const tarjeta = promo => `
+    // Estado del cupón para quien mira la página: ¿lo puede usar hoy?
+    const estadoPromo = promo => {
+        if (promo.para_ti) {
+            return promo.para_ti.disponible
+                ? { disponible: true, texto: 'Disponible para ti hoy', clase: 'ok' }
+                : { disponible: false, texto: promo.para_ti.motivo, clase: 'no' };
+        }
+
+        if (!promo.aplica_hoy) {
+            return { disponible: false, texto: `Hoy no aplica: solo válido ${promo.dias_texto}.`, clase: 'no' };
+        }
+
+        return { disponible: true, texto: null, clase: '' };
+    };
+
+    const tarjeta = promo => {
+        const estado = estadoPromo(promo);
+
+        return `
         <div class="promo-card ${promo.solo_registrados ? 'vip-card' : ''}">
             <div class="promo-badge">${escaparHtmlSCM(textoVigenciaPromocionTienda(promo))}</div>
             <h3>${escaparHtmlSCM(promo.nombre)}</h3>
             <p>${escaparHtmlSCM(promo.descripcion || '')}</p>
-            <p style="font-size:.85rem; color:#777; margin-top:8px;">${escaparHtmlSCM(textoAlcancePromocionTienda(promo))}${promo.solo_registrados ? ' · Solo usuarios registrados' : ''}</p>
+            <p style="font-size:.85rem; color:#777; margin-top:8px;">${escaparHtmlSCM(textoAlcancePromocionTienda(promo))}</p>
+            ${promo.reglas_texto ? `<p class="promo-reglas">${escaparHtmlSCM(promo.reglas_texto)}</p>` : ''}
+            ${estado.texto ? `<p class="promo-estado ${estado.clase}">${escaparHtmlSCM(estado.texto)}</p>` : ''}
             <div class="promo-code-box">
                 <span class="promo-code">${escaparHtmlSCM(promo.codigo)}</span>
-                <button class="btn-aplicar" data-codigo="${escaparHtmlSCM(promo.codigo)}">Aplicar (${escaparHtmlSCM(textoDescuentoTienda(promo))})</button>
+                <button class="btn-aplicar" data-codigo="${escaparHtmlSCM(promo.codigo)}" ${estado.disponible ? '' : 'disabled'}>${estado.disponible ? `Aplicar (${escaparHtmlSCM(textoDescuentoTienda(promo))})` : 'No disponible'}</button>
             </div>
         </div>`;
+    };
 
     try {
         const promociones = await obtenerPromocionesVigentesTienda();
@@ -619,15 +644,97 @@ const ETIQUETAS_METODO_TIENDA = {
     transferencia: 'Transferencia (SPEI)'
 };
 
-function mostrarEnlacesClienteTienda() {
-    const enlace = document.getElementById('nav-monedero');
-    if (!enlace) return;
+// ------------------------------------------------------------
+// MENÚ DE USUARIO DE LA NAVBAR
+// Sin sesión: botón "Iniciar Sesión". Con sesión: menú desplegable
+// con las opciones que le corresponden a su rol.
+// ------------------------------------------------------------
+const OPCIONES_MENU_USUARIO_TIENDA = {
+    cliente: [
+        { icono: '𖹭', texto: 'Mi perfil', href: 'perfil.html' },
+        { icono: '🗒', texto: 'Mis pedidos', href: 'perfil.html#pedidos' },
+        { icono: '$', texto: 'Mi monedero', href: 'monedero.html' },
+        { icono: '✉︎', texto: 'Atención a clientes', href: 'perfil.html#atencion' }
+    ],
+    personal: [
+        { icono: '🛠', texto: 'Panel de administración', href: 'admin.html' },
+        { icono: '⏣', texto: 'Mi cuenta', href: 'admin-configuracion.html' }
+    ]
+};
 
-    let usuario = null;
-    try { usuario = JSON.parse(localStorage.getItem('casaBarro_usuario')); } catch (error) { usuario = null; }
+const ETIQUETAS_ROL_MENU_TIENDA = { admin: 'Administrador', vendedor: 'Ventas', logistica: 'Logística', soporte: 'Soporte', cliente: 'Cliente' };
 
-    enlace.style.display = haySesionTienda() && usuario && usuario.rol === 'cliente' ? '' : 'none';
+function confirmarCierreSesionTienda() {
+    return Swal.fire({
+        title: '¿Cerrar sesión?',
+        text: 'Tu pedido guardado seguirá esperándote cuando vuelvas a entrar.',
+        icon: 'question',
+        showCancelButton: true,
+        confirmButtonColor: '#3c4a45',
+        confirmButtonText: 'Sí, salir',
+        cancelButtonText: 'Cancelar'
+    }).then(resultado => {
+        if (resultado.isConfirmed) return cerrarSesionTienda('index.html');
+        return null;
+    });
 }
+
+window.configurarMenuUsuarioTienda = function () {
+    const botonLogin = document.getElementById('btn-login');
+    const contenedor = document.getElementById('nav-usuario');
+    if (!botonLogin || !contenedor) return;
+
+    const usuario = usuarioSesionTienda();
+    const conSesion = Boolean(haySesionTienda() && usuario);
+
+    botonLogin.style.display = conSesion ? 'none' : '';
+    contenedor.style.display = conSesion ? '' : 'none';
+    if (!conSesion) return;
+
+    const nombre = String(usuario.nombre || 'Mi cuenta').trim();
+    const opciones = usuario.rol === 'cliente' ? OPCIONES_MENU_USUARIO_TIENDA.cliente : OPCIONES_MENU_USUARIO_TIENDA.personal;
+    const menu = document.getElementById('nav-menu');
+    const boton = document.getElementById('nav-usuario-boton');
+
+    document.getElementById('nav-avatar').textContent = nombre.charAt(0).toUpperCase() || '?';
+    document.getElementById('nav-usuario-nombre').textContent = nombre.split(/\s+/)[0];
+
+    menu.innerHTML = `
+        <div class="nav-menu-cabecera">
+            <strong>${escaparHtmlSCM(nombre)}</strong>
+            <small>${escaparHtmlSCM(usuario.correo || '')}</small>
+            <span class="nav-menu-rol">${escaparHtmlSCM(ETIQUETAS_ROL_MENU_TIENDA[usuario.rol] || usuario.rol || '')}</span>
+        </div>
+        ${opciones.map(opcion => `<a class="nav-menu-item" role="menuitem" href="${opcion.href}"><span aria-hidden="true">${opcion.icono}</span>${opcion.texto}</a>`).join('')}
+        <div class="nav-menu-separador"></div>
+        <button type="button" class="nav-menu-item nav-menu-salir" role="menuitem" id="nav-cerrar-sesion"><span aria-hidden="true">➜]</span>Cerrar sesión</button>`;
+
+    const mostrarMenu = abrir => {
+        menu.hidden = !abrir;
+        boton.setAttribute('aria-expanded', abrir ? 'true' : 'false');
+    };
+
+    // Los eventos globales se registran una sola vez por página
+    if (!contenedor.dataset.listo) {
+        contenedor.dataset.listo = '1';
+
+        boton.addEventListener('click', evento => {
+            evento.stopPropagation();
+            mostrarMenu(menu.hidden);
+        });
+        document.addEventListener('click', evento => {
+            if (!contenedor.contains || !contenedor.contains(evento.target)) mostrarMenu(false);
+        });
+        document.addEventListener('keydown', evento => {
+            if (evento.key === 'Escape') mostrarMenu(false);
+        });
+    }
+
+    document.getElementById('nav-cerrar-sesion').addEventListener('click', () => {
+        mostrarMenu(false);
+        confirmarCierreSesionTienda();
+    });
+};
 
 window.irAPagarTienda = function () {
     if (haySesionTienda()) {
@@ -1104,6 +1211,7 @@ window.abrirFormularioTicketTienda = async function (pedidoIdPreseleccionado = n
 
     const campo = 'width:100%; padding:9px; border:1px solid #ccc; border-radius:8px; font-family:inherit; box-sizing:border-box;';
     const etiqueta = 'display:block; font-size:.8rem; font-weight:bold; color:#555; margin:12px 0 4px 0; text-align:left;';
+    let captcha = null;
 
     const resultado = await Swal.fire({
         title: 'Contáctanos',
@@ -1120,8 +1228,10 @@ window.abrirFormularioTicketTienda = async function (pedidoIdPreseleccionado = n
             <select id="tk-pedido" style="${campo}"><option value="">Ninguno</option>${pedidos.map(p => `<option value="${p.id}" ${Number(pedidoIdPreseleccionado) === p.id ? 'selected' : ''}>${escaparHtmlSCM(p.folio)} · ${escaparHtmlSCM(fechaCortaTienda(p.fecha))} · ${dineroTienda(p.total)}</option>`).join('')}</select>` : ''}
             <label style="${etiqueta}">Mensaje</label>
             <textarea id="tk-mensaje" style="${campo} min-height:110px;" maxlength="1000" placeholder="Cuéntanos en qué podemos ayudarte..."></textarea>
+            <div id="captcha-ticket" class="captcha-contenedor captcha-modal"></div>
         </div>`,
-        didOpen: () => {
+        didOpen: async () => {
+            captcha = await renderizarCaptchaTienda(document.getElementById('captcha-ticket'));
             const motivo = document.getElementById('tk-motivo');
             motivo.addEventListener('change', () => {
                 document.getElementById('tk-asunto-otro').style.display = motivo.value === 'Otro' ? '' : 'none';
@@ -1131,6 +1241,8 @@ window.abrirFormularioTicketTienda = async function (pedidoIdPreseleccionado = n
             const motivo = document.getElementById('tk-motivo').value;
             const asunto = motivo === 'Otro' ? document.getElementById('tk-asunto-otro').value.trim() : motivo;
             const campoPedido = document.getElementById('tk-pedido');
+            const captchaToken = tokenCaptchaObligatorioTienda(captcha, true);
+            if (captchaToken === null) return false;
 
             try {
                 return await apiCarritoTienda('/atencion/ticket', {
@@ -1138,10 +1250,12 @@ window.abrirFormularioTicketTienda = async function (pedidoIdPreseleccionado = n
                     body: JSON.stringify({
                         asunto,
                         mensaje: document.getElementById('tk-mensaje').value.trim(),
-                        pedido_id: campoPedido && campoPedido.value ? Number(campoPedido.value) : null
+                        pedido_id: campoPedido && campoPedido.value ? Number(campoPedido.value) : null,
+                        captcha_token: captchaToken
                     })
                 });
             } catch (error) {
+                if (captcha) captcha.reiniciar();
                 Swal.showValidationMessage(error.message);
                 return false;
             }
@@ -1326,6 +1440,123 @@ window.cargarPerfilTienda = async function () {
         } else {
             datos.innerHTML = `<p style="color:#b7410e;">${escaparHtmlSCM(error.message)}</p>`;
         }
+    }
+};
+
+// ------------------------------------------------------------
+// ETAPA 4 · DÍA 6 · SEGURIDAD DE SESIÓN
+// La sesión real vive en el servidor (y en una cookie HttpOnly);
+// aquí solo se guarda lo necesario para pintar la interfaz.
+// ------------------------------------------------------------
+const CLAVES_SESION_LOCAL_TIENDA = [
+    'casaBarro_token', 'casaBarro_usuario', 'casaBarro_volver',
+    'casaBarro_carrito', 'casaBarro_cupon', 'casaBarro_propina', 'casaBarro_totalFinal'
+];
+
+function limpiarSesionLocalTienda() {
+    CLAVES_SESION_LOCAL_TIENDA.forEach(clave => localStorage.removeItem(clave));
+    carrito = [];
+    cuponAplicado = null;
+    propinaPorcentaje = 0;
+}
+
+window.cerrarSesionTienda = async function (destino = 'index.html') {
+    try {
+        await fetch(`${API_TIENDA_BASE}/auth/logout`, { method: 'POST' });
+    } catch (error) {
+        console.warn('No se pudo avisar al servidor del cierre de sesión:', error.message);
+    }
+
+    limpiarSesionLocalTienda();
+    window.location.href = destino;
+};
+
+// Misma política que el servidor: 8+ caracteres con letras y números
+function validarPasswordLocalTienda(password, correo = '') {
+    if (String(password).length < 8) return 'La contraseña debe tener al menos 8 caracteres.';
+    if (String(password).length > 128) return 'La contraseña no puede superar 128 caracteres.';
+    if (!/[A-Za-z]/.test(password) || !/\d/.test(password)) return 'La contraseña debe incluir letras y números.';
+    if (correo && String(password).toLowerCase() === String(correo).toLowerCase()) return 'La contraseña no puede ser igual a tu correo.';
+    return null;
+}
+
+function validarRegistroLocalTienda(datos) {
+    if (datos.nombre.length < 3) return 'Escribe tu nombre completo (mínimo 3 caracteres).';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(datos.correo)) return 'Escribe un correo electrónico válido.';
+    return validarPasswordLocalTienda(datos.password, datos.correo);
+}
+
+// Al cargar cada página se comprueba que la sesión siga vigente en el servidor
+window.verificarSesionTienda = async function () {
+    const usuarioLocal = usuarioSesionTienda();
+    if (!localStorage.getItem('casaBarro_token') && !usuarioLocal) return;
+
+    // Versiones anteriores guardaban la contraseña en el navegador: se elimina
+    if (usuarioLocal && 'password' in usuarioLocal) {
+        delete usuarioLocal.password;
+        localStorage.setItem('casaBarro_usuario', JSON.stringify(usuarioLocal));
+    }
+
+    try {
+        const respuesta = await fetch(`${API_TIENDA_BASE}/auth/sesion`, { cache: 'no-store' });
+
+        if (respuesta.status === 401) {
+            limpiarSesionLocalTienda();
+            configurarMenuUsuarioTienda();
+            avisoTienda('info', 'Tu sesión expiró. Inicia sesión de nuevo.');
+            return;
+        }
+
+        if (respuesta.ok) {
+            const datos = await respuesta.json();
+            localStorage.setItem('casaBarro_usuario', JSON.stringify({ ...(usuarioLocal || {}), ...datos.usuario }));
+            configurarMenuUsuarioTienda();
+        }
+    } catch (error) {
+        // Sin conexión: se conserva lo que ya había
+    }
+};
+
+window.cambiarPasswordTienda = async function () {
+    const campo = 'width:100%; padding:9px; border:1px solid #ccc; border-radius:8px; font-family:inherit; box-sizing:border-box;';
+    const etiqueta = 'display:block; font-size:.8rem; font-weight:bold; color:#555; margin:12px 0 4px 0; text-align:left;';
+
+    const resultado = await Swal.fire({
+        title: 'Cambiar contraseña',
+        confirmButtonColor: '#3c4a45',
+        showCancelButton: true,
+        confirmButtonText: 'Cambiar contraseña',
+        cancelButtonText: 'Cancelar',
+        html: `<div style="text-align:left;">
+            <label style="${etiqueta}">Contraseña actual</label>
+            <input id="pw-actual" type="password" autocomplete="current-password" style="${campo}">
+            <label style="${etiqueta}">Nueva contraseña</label>
+            <input id="pw-nueva" type="password" autocomplete="new-password" style="${campo}" placeholder="Mínimo 8 caracteres, con letras y números">
+            <label style="${etiqueta}">Repite la nueva contraseña</label>
+            <input id="pw-repetir" type="password" autocomplete="new-password" style="${campo}">
+        </div>`,
+        preConfirm: async () => {
+            const actual = document.getElementById('pw-actual').value;
+            const nueva = document.getElementById('pw-nueva').value;
+            const repetir = document.getElementById('pw-repetir').value;
+            const usuario = usuarioSesionTienda();
+
+            if (!actual) { Swal.showValidationMessage('Escribe tu contraseña actual.'); return false; }
+            const problema = validarPasswordLocalTienda(nueva, usuario ? usuario.correo : '');
+            if (problema) { Swal.showValidationMessage(problema); return false; }
+            if (nueva !== repetir) { Swal.showValidationMessage('Las contraseñas nuevas no coinciden.'); return false; }
+
+            try {
+                return await apiCarritoTienda('/auth/password', { method: 'PUT', body: JSON.stringify({ password_actual: actual, password_nueva: nueva }) });
+            } catch (error) {
+                Swal.showValidationMessage(error.message);
+                return false;
+            }
+        }
+    });
+
+    if (resultado.isConfirmed && resultado.value) {
+        Swal.fire({ icon: 'success', title: '¡Listo!', text: resultado.value.mensaje, confirmButtonColor: '#3c4a45' });
     }
 };
 
@@ -2569,6 +2800,12 @@ function activarAlertas() {
     const formLogin = document.getElementById('form-login');
     if(formLogin) formLogin.addEventListener('submit', window.iniciarSesion);
 
+    const btnRecuperar = document.getElementById('btn-recuperar');
+    if(btnRecuperar) btnRecuperar.addEventListener('click', window.abrirRecuperacionPassword);
+
+    iniciarCaptchasFormulariosTienda();
+    iniciarRestablecerPasswordTienda();
+
     const btnCerrarSesion = document.getElementById('btn-cerrar-sesion');
     if(btnCerrarSesion) btnCerrarSesion.addEventListener('click', () => {
         Swal.fire({
@@ -2576,8 +2813,10 @@ function activarAlertas() {
             showCancelButton: true, confirmButtonColor: '#557268', cancelButtonColor: '#8a8a8a', confirmButtonText: 'Sí, salir', cancelButtonText: 'Cancelar'
         }).then((result) => {
             if (result.isConfirmed) {
-                localStorage.removeItem('casaBarro_usuario');
-                Swal.fire({ title: 'Sesión cerrada', text: '¡Esperamos verte pronto en Casa Barro!', icon: 'success', timer: 1500, showConfirmButton: false }).then(() => window.location.href = 'index.html');
+                fetch(`${API_TIENDA_BASE}/auth/logout`, { method: 'POST' }).catch(() => {}).finally(() => {
+                    limpiarSesionLocalTienda();
+                    Swal.fire({ title: 'Sesión cerrada', text: '¡Esperamos verte pronto en Casa Barro!', icon: 'success', timer: 1500, showConfirmButton: false }).then(() => window.location.href = 'index.html');
+                });
             }
         });
     });
@@ -8887,6 +9126,7 @@ function renderTablaRolesERP(personal, usuarioActual) {
                             <option value="admin" ${persona.rol === 'admin' ? 'selected' : ''}>Administrador</option>
                             <option value="vendedor" ${persona.rol === 'vendedor' ? 'selected' : ''}>Ventas</option>
                             <option value="logistica" ${persona.rol === 'logistica' ? 'selected' : ''}>Logística</option>
+                            <option value="soporte" ${persona.rol === 'soporte' ? 'selected' : ''}>Soporte</option>
                         </select>
                     </td>
                     <td>
@@ -8982,7 +9222,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         'components/footer.html'
     );
 
-    mostrarEnlacesClienteTienda();
+    configurarMenuUsuarioTienda();
 
 
     // 2. Cargar Menú Lateral (Vista Admin)
@@ -9171,6 +9411,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     activarAlertas();
 
+    await verificarSesionTienda();
     await sincronizarCarritoSesion();
 
     actualizarUI();
@@ -9364,24 +9605,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 window.cerrarSesionAdmin = async function(e) {
     if (e) e.preventDefault();
-
-    const usuarioActual = JSON.parse(localStorage.getItem('casaBarro_usuario'));
-
-    if (usuarioActual && usuarioActual.id) {
-        try {
-            await fetch('http://localhost:3000/api/logout', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ usuario_id: usuarioActual.id })
-            });
-        } catch (error) {
-            console.warn('No se pudo registrar el cierre de sesión:', error);
-        }
-    }
-
-    localStorage.removeItem('casaBarro_usuario');
-    localStorage.removeItem('casaBarro_token');
-    window.location.href = 'index.html';
+    await cerrarSesionTienda('index.html');
 }
 
 window.intentarPublicar = function(tipo) {
@@ -9647,7 +9871,7 @@ window.cargarPersonal = async function() {
         
         let htmlFilas = '';
         resultado.data.forEach(emp => {
-            let badgeColor = emp.rol === 'admin' ? '#b7410e' : emp.rol === 'logistica' ? '#d9822b' : '#557268';
+            let badgeColor = emp.rol === 'admin' ? '#b7410e' : emp.rol === 'logistica' ? '#d9822b' : emp.rol === 'soporte' ? '#4a6fa5' : '#557268';
             const empData = JSON.stringify(emp).replace(/'/g, "\\'").replace(/"/g, "&quot;");
 
             htmlFilas += `
@@ -9731,6 +9955,7 @@ window.editarPersonal = function(emp) {
                 <select id="edit-emp-rol" class="swal2-select" style="margin:0; width:100%;">
                     <option value="vendedor" ${emp.rol === 'vendedor' ? 'selected' : ''}>Vendedor</option>
                     <option value="logistica" ${emp.rol === 'logistica' ? 'selected' : ''}>Logística</option>
+                    <option value="soporte" ${emp.rol === 'soporte' ? 'selected' : ''}>Soporte</option>
                     <option value="admin" ${emp.rol === 'admin' ? 'selected' : ''}>Administrador Maestro</option>
                 </select>
             </form>
@@ -9810,6 +10035,110 @@ window.eliminarPersonal = function(id, nombre) {
     });
 }
 
+// ============================================================
+// CAPTCHA · CLOUDFLARE TURNSTILE
+// La llave pública se pide al servidor (/api/config/captcha) y el
+// script de Cloudflare se carga una sola vez, solo en las pantallas
+// que lo usan. Cada formulario envía el token como captcha_token.
+// ============================================================
+let configCaptchaTienda = null;
+let promesaScriptTurnstile = null;
+
+async function obtenerConfigCaptchaTienda() {
+    if (configCaptchaTienda) return configCaptchaTienda;
+
+    try {
+        const respuesta = await fetch(`${API_TIENDA_BASE}/config/captcha`, { cache: 'no-store' });
+        configCaptchaTienda = respuesta.ok ? await respuesta.json() : { habilitado: false };
+    } catch (error) {
+        configCaptchaTienda = { habilitado: false };
+    }
+
+    return configCaptchaTienda;
+}
+
+function cargarScriptTurnstileTienda() {
+    if (window.turnstile) return Promise.resolve(window.turnstile);
+    if (promesaScriptTurnstile) return promesaScriptTurnstile;
+
+    promesaScriptTurnstile = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+        script.async = true;
+        script.defer = true;
+        script.onload = () => resolve(window.turnstile);
+        script.onerror = () => {
+            promesaScriptTurnstile = null;
+            reject(new Error('No se pudo cargar la verificación de seguridad. Revisa tu conexión.'));
+        };
+        document.head.appendChild(script);
+    });
+
+    return promesaScriptTurnstile;
+}
+
+// Dibuja el CAPTCHA dentro del contenedor y devuelve un control { token(), reiniciar() }
+async function renderizarCaptchaTienda(contenedor) {
+    const sinCaptcha = { token: () => '', reiniciar: () => {}, activo: false };
+    if (!contenedor) return sinCaptcha;
+
+    const config = await obtenerConfigCaptchaTienda();
+
+    if (!config.habilitado || !config.site_key) {
+        contenedor.hidden = true;
+        return sinCaptcha;
+    }
+
+    try {
+        const turnstile = await cargarScriptTurnstileTienda();
+        contenedor.hidden = false;
+        contenedor.innerHTML = '';
+
+        const widgetId = turnstile.render(contenedor, {
+            sitekey: config.site_key,
+            language: 'es',
+            theme: 'light'
+        });
+
+        return {
+            activo: true,
+            token: () => turnstile.getResponse(widgetId) || '',
+            reiniciar: () => { try { turnstile.reset(widgetId); } catch (error) { /* sin acción */ } }
+        };
+    } catch (error) {
+        contenedor.hidden = false;
+        contenedor.textContent = error.message;
+        contenedor.classList.add('captcha-error');
+        return { ...sinCaptcha, activo: true };
+    }
+}
+
+// Exige el token antes de enviar; muestra aviso si falta
+function tokenCaptchaObligatorioTienda(captcha, enModal = false) {
+    if (!captcha || !captcha.activo) return '';
+
+    const token = captcha.token();
+
+    if (!token) {
+        const mensaje = 'Completa la verificación de seguridad (CAPTCHA).';
+        if (enModal) Swal.showValidationMessage(mensaje);
+        else Swal.fire({ icon: 'warning', title: 'Verificación pendiente', text: mensaje, confirmButtonColor: '#3c4a45' });
+        return null;
+    }
+
+    return token;
+}
+
+const captchasFormularioTienda = {};
+
+async function iniciarCaptchasFormulariosTienda() {
+    for (const [formularioId, contenedorId] of [['form-login', 'captcha-login'], ['form-registro', 'captcha-registro']]) {
+        if (document.getElementById(formularioId)) {
+            captchasFormularioTienda[formularioId] = await renderizarCaptchaTienda(document.getElementById(contenedorId));
+        }
+    }
+}
+
 // MÓDULO AUTENTICACIÓN
 window.iniciarSesion = async function(event) {
     event.preventDefault();
@@ -9817,32 +10146,223 @@ window.iniciarSesion = async function(event) {
     const passwordInput = document.getElementById('login-password');
     if(!correoInput || !passwordInput) return;
 
+    const captcha = captchasFormularioTienda['form-login'];
+    const captchaToken = tokenCaptchaObligatorioTienda(captcha);
+    if (captchaToken === null) return;
+
+    const boton = event.target.querySelector('button[type="submit"]');
+    if (boton) boton.disabled = true;
+
     try {
-        const respuesta = await fetch('http://localhost:3000/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ correo: correoInput.value, password: passwordInput.value }) });
+        const respuesta = await fetch(`${API_TIENDA_BASE}/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ correo: correoInput.value, password: passwordInput.value, captcha_token: captchaToken }) });
         const resultado = await respuesta.json();
 
         if (respuesta.ok && resultado.mensaje === "Éxito") {
             localStorage.setItem('casaBarro_usuario', JSON.stringify(resultado.usuario));
             localStorage.setItem('casaBarro_token', resultado.token || '');
             Swal.fire({ toast: true, position: 'top-end', icon: 'success', title: 'Sesión iniciada', showConfirmButton: false, timer: 1500 }).then(() => {
-                const esPersonalCasaBarro = ['admin', 'vendedor', 'logistica'].includes(resultado.usuario.rol);
+                const rol = resultado.usuario.rol;
+                const esPersonalCasaBarro = ROLES_UI_CASA_BARRO.includes(rol);
                 const volverA = localStorage.getItem('casaBarro_volver');
                 localStorage.removeItem('casaBarro_volver');
                 const destinosPermitidos = ['pago.html', 'carrito.html', 'monedero.html'];
-                window.location.href = esPersonalCasaBarro ? 'admin.html' : (destinosPermitidos.includes(volverA) ? volverA : 'perfil.html');
+                // Soporte entra directo a su panel de tickets
+                const destinoPersonal = rol === 'soporte' ? 'admin-tickets.html' : 'admin.html';
+                window.location.href = esPersonalCasaBarro ? destinoPersonal : (destinosPermitidos.includes(volverA) ? volverA : 'perfil.html');
             });
-        } else { Swal.fire({ toast: true, position: 'top-end', icon: 'error', title: resultado.error || 'Credenciales inválidas', showConfirmButton: false, timer: 2500 }); }
-    } catch (error) { Swal.fire({ toast: true, position: 'top-end', icon: 'error', title: 'Sin conexión', showConfirmButton: false, timer: 2500 }); }
+        } else {
+            if (captcha) captcha.reiniciar();
+            Swal.fire({
+                icon: respuesta.status === 429 ? 'warning' : 'error',
+                title: respuesta.status === 429 ? 'Demasiados intentos' : 'No se pudo iniciar sesión',
+                text: resultado.error || 'Credenciales inválidas',
+                confirmButtonColor: '#3c4a45'
+            });
+        }
+    } catch (error) {
+        if (captcha) captcha.reiniciar();
+        Swal.fire({ toast: true, position: 'top-end', icon: 'error', title: 'Sin conexión', showConfirmButton: false, timer: 2500 });
+    } finally {
+        if (boton) boton.disabled = false;
+    }
 }
 
 window.registrarUsuario = async function(event) {
     event.preventDefault();
     const inputs = event.target.querySelectorAll('input');
-    const data = { nombre: inputs[0] ? inputs[0].value : '', correo: inputs[1] ? inputs[1].value : '', password: inputs[2] ? inputs[2].value : '', rol: 'cliente', empresa: document.getElementById('reg-empresa') ? document.getElementById('reg-empresa').value : null };
+    const datos = {
+        nombre: inputs[0] ? inputs[0].value.trim() : '',
+        correo: inputs[1] ? inputs[1].value.trim() : '',
+        password: inputs[2] ? inputs[2].value : '',
+        empresa: document.getElementById('reg-empresa') ? document.getElementById('reg-empresa').value.trim() : ''
+    };
+
+    const problema = validarRegistroLocalTienda(datos);
+    if (problema) {
+        return Swal.fire({ icon: 'warning', title: 'Revisa tus datos', text: problema, confirmButtonColor: '#3c4a45' });
+    }
+
+    const captcha = captchasFormularioTienda['form-registro'];
+    const captchaToken = tokenCaptchaObligatorioTienda(captcha);
+    if (captchaToken === null) return;
+    datos.captcha_token = captchaToken;
+
+    const boton = event.target.querySelector('button[type="submit"]');
+    if (boton) boton.disabled = true;
+
     try {
-        const respuesta = await fetch('http://localhost:3000/api/registro', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
-        if (respuesta.ok) { Swal.fire({ toast: true, position: 'top-end', icon: 'success', title: 'Datos actualizados', showConfirmButton: false, timer: 2000 }).then(() => window.location.href = 'login.html'); }
-    } catch(e) { Swal.fire({ toast: true, position: 'top-end', icon: 'error', title: 'Sin conexión', showConfirmButton: false, timer: 3000 }); }
+        const respuesta = await fetch(`${API_TIENDA_BASE}/auth/registro`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(datos) });
+        const resultado = await respuesta.json().catch(() => ({}));
+
+        if (respuesta.ok) {
+            await Swal.fire({ icon: 'success', title: '¡Cuenta creada!', text: 'Ya puedes iniciar sesión con tu correo y contraseña. Te enviamos un correo de bienvenida.', confirmButtonColor: '#3c4a45' });
+            window.location.href = 'login.html';
+        } else {
+            if (captcha) captcha.reiniciar();
+            Swal.fire({ icon: respuesta.status === 429 ? 'warning' : 'error', title: 'No se pudo crear la cuenta', text: resultado.error || 'Intenta de nuevo.', confirmButtonColor: '#3c4a45' });
+        }
+    } catch (e) {
+        if (captcha) captcha.reiniciar();
+        Swal.fire({ toast: true, position: 'top-end', icon: 'error', title: 'Sin conexión', showConfirmButton: false, timer: 3000 });
+    } finally {
+        if (boton) boton.disabled = false;
+    }
+}
+
+// ============================================================
+// RECUPERACIÓN DE CONTRASEÑA
+// 1) login.html → "¿Olvidaste tu contraseña?" abre el formulario con CAPTCHA
+// 2) El correo trae restablecer.html?token=... para guardar la nueva contraseña
+// ============================================================
+window.abrirRecuperacionPassword = async function(evento) {
+    if (evento) evento.preventDefault();
+
+    let captcha = null;
+    const correoLogin = document.getElementById('login-correo')?.value.trim() || '';
+
+    const resultado = await Swal.fire({
+        title: 'Recuperar contraseña',
+        html: `<div class="recuperar-modal">
+            <p class="recuperar-texto">Escribe el correo de tu cuenta y te enviaremos un enlace para crear una nueva contraseña.</p>
+            <input type="email" id="recuperar-correo" class="swal2-input recuperar-input" placeholder="Correo electrónico" maxlength="120" autocomplete="email" value="${escaparHtmlSCM(correoLogin)}">
+            <div id="captcha-recuperar" class="captcha-contenedor captcha-modal"></div>
+        </div>`,
+        showCancelButton: true,
+        confirmButtonText: 'Enviar enlace',
+        cancelButtonText: 'Cancelar',
+        confirmButtonColor: '#3c4a45',
+        showLoaderOnConfirm: true,
+        didOpen: async () => {
+            captcha = await renderizarCaptchaTienda(document.getElementById('captcha-recuperar'));
+        },
+        preConfirm: async () => {
+            const correo = document.getElementById('recuperar-correo').value.trim();
+
+            if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(correo)) {
+                Swal.showValidationMessage('Escribe un correo electrónico válido.');
+                return false;
+            }
+
+            const captchaToken = tokenCaptchaObligatorioTienda(captcha, true);
+            if (captchaToken === null) return false;
+
+            try {
+                const respuesta = await fetch(`${API_TIENDA_BASE}/auth/recuperar`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ correo, captcha_token: captchaToken })
+                });
+                const datos = await respuesta.json().catch(() => ({}));
+
+                if (!respuesta.ok) throw new Error(datos.error || 'No se pudo enviar el enlace.');
+                return datos;
+            } catch (error) {
+                if (captcha) captcha.reiniciar();
+                Swal.showValidationMessage(error.message === 'Failed to fetch' ? 'Sin conexión con el servidor.' : error.message);
+                return false;
+            }
+        }
+    });
+
+    if (resultado.isConfirmed && resultado.value) {
+        Swal.fire({ icon: 'success', title: 'Revisa tu correo', text: resultado.value.mensaje, confirmButtonColor: '#3c4a45' });
+    }
+};
+
+async function iniciarRestablecerPasswordTienda() {
+    const formulario = document.getElementById('form-restablecer');
+    if (!formulario) return;
+
+    const estado = document.getElementById('restablecer-estado');
+    const token = new URLSearchParams(window.location.search).get('token') || '';
+
+    const mostrarEnlaceInvalido = mensaje => {
+        formulario.hidden = true;
+        estado.hidden = false;
+        estado.classList.add('restablecer-estado-error');
+        estado.textContent = mensaje;
+        document.getElementById('restablecer-solicitar').hidden = false;
+    };
+
+    // El token no se queda visible en la barra de direcciones ni en el historial
+    window.history.replaceState(null, '', window.location.pathname);
+
+    if (!/^[a-f0-9]{64}$/.test(token)) {
+        return mostrarEnlaceInvalido('El enlace no es válido. Solicita uno nuevo desde "¿Olvidaste tu contraseña?".');
+    }
+
+    try {
+        const respuesta = await fetch(`${API_TIENDA_BASE}/auth/recuperar/validar?token=${encodeURIComponent(token)}`, { cache: 'no-store' });
+        const datos = await respuesta.json().catch(() => ({}));
+        if (!respuesta.ok) return mostrarEnlaceInvalido(datos.error || 'El enlace no es válido o ya expiró.');
+    } catch (error) {
+        return mostrarEnlaceInvalido('Sin conexión con el servidor. Intenta de nuevo en un momento.');
+    }
+
+    estado.hidden = true;
+    formulario.hidden = false;
+
+    formulario.addEventListener('submit', async evento => {
+        evento.preventDefault();
+
+        const password = document.getElementById('restablecer-password').value;
+        const confirmacion = document.getElementById('restablecer-confirmar').value;
+        const problema = validarPasswordLocalTienda(password);
+
+        if (problema) {
+            return Swal.fire({ icon: 'warning', title: 'Contraseña no válida', text: problema, confirmButtonColor: '#3c4a45' });
+        }
+        if (password !== confirmacion) {
+            return Swal.fire({ icon: 'warning', title: 'Revisa tu contraseña', text: 'Las contraseñas no coinciden.', confirmButtonColor: '#3c4a45' });
+        }
+
+        const boton = formulario.querySelector('button[type="submit"]');
+        boton.disabled = true;
+
+        try {
+            const respuesta = await fetch(`${API_TIENDA_BASE}/auth/restablecer`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ token, password, password_confirmacion: confirmacion })
+            });
+            const datos = await respuesta.json().catch(() => ({}));
+
+            if (!respuesta.ok) {
+                boton.disabled = false;
+                return Swal.fire({ icon: 'error', title: 'No se pudo cambiar la contraseña', text: datos.error || 'Intenta de nuevo.', confirmButtonColor: '#3c4a45' });
+            }
+
+            // Cualquier sesión local anterior ya no es válida
+            localStorage.removeItem('casaBarro_token');
+            localStorage.removeItem('casaBarro_usuario');
+
+            await Swal.fire({ icon: 'success', title: '¡Contraseña actualizada!', text: datos.mensaje, confirmButtonColor: '#3c4a45' });
+            window.location.href = 'login.html';
+        } catch (error) {
+            boton.disabled = false;
+            Swal.fire({ toast: true, position: 'top-end', icon: 'error', title: 'Sin conexión', showConfirmButton: false, timer: 2500 });
+        }
+    });
 }
 
 window.guardarConfiguracion = async function(event) {
@@ -9850,21 +10370,41 @@ window.guardarConfiguracion = async function(event) {
     const userLogueado = JSON.parse(localStorage.getItem('casaBarro_usuario'));
     if (!userLogueado) return;
 
+    const nuevaPassword = document.getElementById('conf-pass') ? document.getElementById('conf-pass').value : '';
+    const passwordActual = document.getElementById('conf-pass-actual') ? document.getElementById('conf-pass-actual').value : '';
+
     const nuevaData = {
-        nombre: document.getElementById('conf-nombre').value,
-        correo: document.getElementById('conf-correo').value,
-        password: document.getElementById('conf-pass').value,
-        telefono: document.getElementById('conf-telefono').value,
-        usuario_id_actor: userLogueado.id
+        nombre: document.getElementById('conf-nombre').value.trim(),
+        correo: document.getElementById('conf-correo').value.trim(),
+        telefono: document.getElementById('conf-telefono').value.trim()
     };
 
+    if (nuevaPassword) {
+        const problema = validarPasswordLocalTienda(nuevaPassword);
+        if (problema) return Swal.fire({ icon: 'warning', title: 'Contraseña no válida', text: problema, confirmButtonColor: '#3c4a45' });
+        if (!passwordActual) return Swal.fire({ icon: 'warning', title: 'Falta tu contraseña actual', text: 'Escríbela para poder cambiar la contraseña.', confirmButtonColor: '#3c4a45' });
+
+        nuevaData.password = nuevaPassword;
+        nuevaData.password_actual = passwordActual;
+    }
+
     try {
-        const res = await fetch(`http://localhost:3000/api/usuarios/${userLogueado.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(nuevaData) });
+        const res = await fetch(`${API_TIENDA_BASE}/usuarios/${userLogueado.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(nuevaData) });
+        const datos = await res.json().catch(() => ({}));
+
         if (res.ok) {
-            userLogueado.nombre = nuevaData.nombre; userLogueado.correo = nuevaData.correo; userLogueado.password = nuevaData.password; userLogueado.telefono = nuevaData.telefono;
+            userLogueado.nombre = nuevaData.nombre; userLogueado.correo = nuevaData.correo; userLogueado.telefono = nuevaData.telefono;
+            delete userLogueado.password;
             localStorage.setItem('casaBarro_usuario', JSON.stringify(userLogueado));
-            document.getElementById('admin-user-name').innerText = `Hola, ${nuevaData.nombre.split(' ')[0]} ♡`;
-            Swal.fire({ toast: true, position: 'top-end', icon: 'success', title: 'Datos actualizados', showConfirmButton: false, timer: 2000 });
+            if (document.getElementById('admin-user-name')) document.getElementById('admin-user-name').innerText = `Hola, ${nuevaData.nombre.split(' ')[0]} ♡`;
+            if (document.getElementById('conf-pass')) document.getElementById('conf-pass').value = '';
+            if (document.getElementById('conf-pass-actual')) document.getElementById('conf-pass-actual').value = '';
+
+            Swal.fire(nuevaPassword
+                ? { icon: 'success', title: 'Contraseña actualizada', text: 'Por seguridad cerramos tus otras sesiones abiertas.', confirmButtonColor: '#3c4a45' }
+                : { toast: true, position: 'top-end', icon: 'success', title: 'Datos actualizados', showConfirmButton: false, timer: 2000 });
+        } else {
+            Swal.fire({ icon: 'error', title: 'No se pudo guardar', text: datos.error || 'Intenta de nuevo.', confirmButtonColor: '#3c4a45' });
         }
     } catch(e) { Swal.fire({ toast: true, position: 'top-end', icon: 'error', title: 'Sin conexión', showConfirmButton: false, timer: 3000 }); }
 }
@@ -9933,7 +10473,9 @@ window.cargarMiActividad = async function() {
                     ? 'Vendedor'
                     : act.rol === 'logistica'
                         ? 'Logística'
-                        : act.rol;
+                        : act.rol === 'soporte'
+                            ? 'Soporte'
+                            : act.rol;
 
             html += `
                 <div class="actividad-item"

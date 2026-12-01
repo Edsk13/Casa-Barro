@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="no-referrer">
+    <meta name="robots" content="noindex">
+    <title>Nueva Contraseña | Casa Barro</title>
+    <link rel="stylesheet" href="css/style.css">
+    <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
+</head>
+<body>
+
+    <div id="navbar-container"></div>
+
+    <main class="auth-container">
+        <div class="auth-card">
+            <h2>Nueva Contraseña</h2>
+            <p>Crea una contraseña nueva para tu cuenta.</p>
+
+            <div id="restablecer-estado" class="restablecer-estado">Validando tu enlace...</div>
+
+            <form class="auth-form" id="form-restablecer" hidden>
+                <input type="password" id="restablecer-password" placeholder="Nueva contraseña" required minlength="8" maxlength="128" autocomplete="new-password">
+                <input type="password" id="restablecer-confirmar" placeholder="Confirma la nueva contraseña" required minlength="8" maxlength="128" autocomplete="new-password">
+                <small class="auth-ayuda">Mínimo 8 caracteres, con letras y números.</small>
+
+                <button type="submit" class="auth-btn">Guardar contraseña</button>
+            </form>
+
+            <div class="auth-links">
+                <a href="login.html" id="restablecer-solicitar" hidden>Volver a iniciar sesión y solicitar un nuevo enlace</a>
+            </div>
+        </div>
+    </main>
+
+    <div id="footer-container"></div>
+
+    <script src="js/app.js"></script>
+</body>
+</html>

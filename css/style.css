@@ -1703,3 +1703,298 @@ nav a:hover {
     color: var(--verde-logo);
     font-size: 1.5rem;
 }
+
+/* ============================================================
+   ETAPA 4 · DÍA 6 · SEGURIDAD
+   ============================================================ */
+.auth-ayuda {
+    display: block;
+    margin: -6px 0 10px 2px;
+    color: #777;
+    font-size: 0.8rem;
+}
+
+/* ============================================================
+   AJUSTES · MENÚ DE USUARIO Y REGLAS DE CUPONES
+   ============================================================ */
+.nav-usuario {
+    position: relative;
+}
+
+.nav-usuario-boton {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: transparent;
+    border: 1px solid var(--verde-logo);
+    color: var(--verde-logo);
+    padding: 5px 12px 5px 6px;
+    border-radius: 25px;
+    cursor: pointer;
+    font-family: inherit;
+    font-weight: bold;
+    font-size: 0.9rem;
+    transition: background 0.2s, color 0.2s;
+}
+
+.nav-usuario-boton:hover,
+.nav-usuario-boton[aria-expanded="true"] {
+    background: var(--verde-logo);
+    color: #fff;
+}
+
+.nav-avatar {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: #f5c26b;
+    color: #3c4a45;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: bold;
+}
+
+.nav-usuario-nombre {
+    max-width: 110px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.nav-caret {
+    font-size: 0.75rem;
+}
+
+.nav-menu {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 8px);
+    min-width: 230px;
+    background: #fff;
+    border: 1px solid #eae5db;
+    border-radius: 12px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+    padding: 8px;
+    z-index: 1000;
+}
+
+.nav-menu[hidden] {
+    display: none;
+}
+
+.nav-menu-cabecera {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 8px 10px 10px 10px;
+    border-bottom: 1px solid #eae5db;
+    margin-bottom: 6px;
+}
+
+.nav-menu-cabecera strong {
+    color: #3c4a45;
+}
+
+.nav-menu-cabecera small {
+    color: #777;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.nav-menu-rol {
+    align-self: flex-start;
+    margin-top: 4px;
+    padding: 2px 10px;
+    border-radius: 12px;
+    background: #eef5f2;
+    color: var(--verde-logo);
+    font-size: 0.72rem;
+    font-weight: bold;
+}
+
+.nav-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 9px 10px;
+    border: none;
+    background: transparent;
+    border-radius: 8px;
+    color: #3c4a45;
+    font-family: inherit;
+    font-size: 0.92rem;
+    text-decoration: none;
+    cursor: pointer;
+    text-align: left;
+    box-sizing: border-box;
+}
+
+.nav-menu-item:hover {
+    background: #f4efe3;
+}
+
+.nav-menu-separador {
+    height: 1px;
+    background: #eae5db;
+    margin: 6px 0;
+}
+
+.nav-menu-salir {
+    color: #b7410e;
+}
+
+@media (max-width: 768px) {
+    .nav-usuario-nombre {
+        display: none;
+    }
+
+    .nav-usuario-boton {
+        padding-right: 8px;
+    }
+}
+
+.promo-reglas {
+    font-size: 0.85rem;
+    color: var(--verde-logo);
+    font-weight: bold;
+    margin-top: 6px;
+}
+
+.promo-estado {
+    font-size: 0.82rem;
+    margin-top: 6px;
+    padding: 4px 10px;
+    border-radius: 8px;
+}
+
+.promo-estado.ok {
+    background: #e3f3ea;
+    color: #2e7d4f;
+}
+
+.promo-estado.no {
+    background: #fdeee6;
+    color: #b7410e;
+}
+
+.btn-aplicar:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.pf-dia {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 8px;
+    border: 1px solid #ccc;
+    border-radius: 8px;
+    font-size: 0.85rem;
+    cursor: pointer;
+}
+/* ============================================================
+   SOPORTE · CAPTCHA · RECUPERACIÓN DE CONTRASEÑA
+   ============================================================ */
+
+/* El atributo hidden debe ganar a los display: flex/block de los componentes */
+.auth-form[hidden],
+.restablecer-estado[hidden],
+.captcha-contenedor[hidden],
+.auth-links a[hidden] {
+    display: none !important;
+}
+
+/* CAPTCHA (Cloudflare Turnstile) */
+.captcha-contenedor {
+    display: flex;
+    justify-content: center;
+    min-height: 65px;
+    margin: 4px 0;
+}
+
+.captcha-contenedor.captcha-modal {
+    margin-top: 14px;
+}
+
+.captcha-contenedor.captcha-error {
+    align-items: center;
+    min-height: 0;
+    padding: 10px;
+    border-radius: 8px;
+    background: #fdeee6;
+    color: #b7410e;
+    font-size: 0.85rem;
+}
+
+/* Modal "Recuperar contraseña" */
+.recuperar-modal {
+    text-align: left;
+}
+
+.recuperar-texto {
+    margin: 0 0 6px 0;
+    color: #555;
+    font-size: 0.93rem;
+    line-height: 1.5;
+}
+
+.swal2-input.recuperar-input {
+    width: 100%;
+    margin: 10px 0 0 0;
+    box-sizing: border-box;
+}
+
+/* Vista restablecer.html */
+.restablecer-estado {
+    margin-bottom: 1rem;
+    padding: 12px 14px;
+    border-radius: 8px;
+    background: #fcf9f2;
+    border: 1px solid #eae5db;
+    color: #555;
+    font-size: 0.95rem;
+    line-height: 1.5;
+}
+
+.restablecer-estado.restablecer-estado-error {
+    background: #fdeee6;
+    border-color: #f3c9b5;
+    color: #b7410e;
+}
+
+/* Menú lateral: sección Soporte */
+.nav-accordion-soporte {
+    color: white;
+}
+
+.nav-accordion-titulo {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: white;
+}
+
+/* Acción rápida del panel de inicio para Soporte */
+.accion-rapida-soporte {
+    display: block;
+    background: #4a6fa5;
+    color: white;
+    padding: 15px 20px;
+    border-radius: 8px;
+    font-weight: bold;
+    font-size: 1rem;
+    text-decoration: none;
+    transition: 0.2s;
+}
+
+.accion-rapida-soporte:hover {
+    background: #3d5d8c;
+}
+
+/* Insignia del rol Soporte en Roles y Accesos */
+.rol-badge.rol-soporte {
+    background: #e4ecf7;
+    color: #2f4f7f;
+}

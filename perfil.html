@@ -23,11 +23,14 @@
             <div class="perfil-card">
                 <h3>Datos Personales</h3>
                 <div id="perfil-datos-contenido"><p style="color: #777;">Cargando tus datos...</p></div>
-                <button class="btn-primary" style="margin-top: 15px; padding: 8px 15px; font-size: 0.9rem;" onclick="editarDatosPerfil()">Editar datos</button>
+                <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 15px;">
+                    <button class="btn-primary" style="padding: 8px 15px; font-size: 0.9rem;" onclick="editarDatosPerfil()">Editar datos</button>
+                    <button class="btn-primary" style="padding: 8px 15px; font-size: 0.9rem; background-color: #557268;" onclick="cambiarPasswordTienda()">Cambiar contraseña</button>
+                </div>
             </div>
 
             <!-- 2. Historial de Pedidos -->
-            <div class="perfil-card">
+            <div class="perfil-card" id="pedidos">
                 <h3>Mis Pedidos</h3>
                 <div id="perfil-pedidos-contenido"><p style="color: #777;">Cargando tus pedidos...</p></div>
                 <button class="btn-primary" style="margin-top: 15px; padding: 8px 15px; font-size: 0.9rem;" onclick="verHistorialPedidos()">Ver historial completo</button>
@@ -41,7 +44,7 @@
             </div>
 
             <!-- 4. Atención a Clientes -->
-            <div class="perfil-card">
+            <div class="perfil-card" id="atencion">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
                     <h3 style="margin-bottom: 0;">Atención a Clientes</h3>
                     <button class="btn-primary" style="padding: 5px 15px; font-size: 0.9rem;" onclick="abrirFormularioTicketTienda()">Nuevo ticket</button>
