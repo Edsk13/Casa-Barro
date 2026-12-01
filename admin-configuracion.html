@@ -41,9 +41,14 @@
                     </div>
 
                     <div>
-                        <label style="font-size: 0.85rem; font-weight: bold; color: #555; display:block; margin-bottom:5px;">Contraseña de Acceso</label>
-                        <input type="text" id="conf-pass" required style="width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #ccc; font-family: inherit;">
-                        <small style="color:#888;">Puedes escribir una nueva para cambiarla, o dejar la actual.</small>
+                        <label style="font-size: 0.85rem; font-weight: bold; color: #555; display:block; margin-bottom:5px;">Contraseña actual</label>
+                        <input type="password" id="conf-pass-actual" autocomplete="current-password" style="width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #ccc; font-family: inherit;">
+                    </div>
+
+                    <div>
+                        <label style="font-size: 0.85rem; font-weight: bold; color: #555; display:block; margin-bottom:5px;">Nueva contraseña</label>
+                        <input type="password" id="conf-pass" autocomplete="new-password" style="width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #ccc; font-family: inherit;">
+                        <small style="color:#888;">Déjala vacía si no quieres cambiarla. Mínimo 8 caracteres, con letras y números.</small>
                     </div>
 
                     <button type="submit" class="btn-primary" style="padding: 12px; border-radius: 8px; font-size: 1rem; width: 100%; margin-top: 10px;">Guardar Cambios</button>
@@ -58,7 +63,6 @@
             if(user) {
                 document.getElementById('conf-nombre').value = user.nombre;
                 document.getElementById('conf-correo').value = user.correo;
-                document.getElementById('conf-pass').value = user.password || ''; 
                 document.getElementById('conf-telefono').value = user.telefono || ''; 
             }
         });

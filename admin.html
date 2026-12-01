@@ -26,9 +26,10 @@
                 <section class="crm-card">
                     <h2 style="margin-top: 0; color: #333; font-size: 1.4rem;">Acciones Rápidas</h2>
                     <div style="display: flex; flex-direction: column; gap: 15px; margin-top: 20px;">
-                        <button style="background: #3e4c46; color: white; border: none; padding: 15px 20px; text-align: left; border-radius: 8px; font-weight: bold; font-size: 1rem; cursor: pointer; transition: 0.2s;" onclick="abrirFormularioProducto()">Agregar producto</button>
-                        <button style="background: #3e4c46; color: white; border: none; padding: 15px 20px; text-align: left; border-radius: 8px; font-weight: bold; font-size: 1rem; cursor: pointer; transition: 0.2s;" onclick="window.location.href='admin-ordenes.html'">Ver pedidos</button>
-                        <button style="background: #3e4c46; color: white; border: none; padding: 15px 20px; text-align: left; border-radius: 8px; font-weight: bold; font-size: 1rem; cursor: pointer; transition: 0.2s;" onclick="abrirFormularioPromocion()">Crear promoción</button>
+                        <button data-roles="admin logistica" style="background: #3e4c46; color: white; border: none; padding: 15px 20px; text-align: left; border-radius: 8px; font-weight: bold; font-size: 1rem; cursor: pointer; transition: 0.2s;" onclick="abrirFormularioProducto()">Agregar producto</button>
+                        <button data-roles="admin vendedor logistica" style="background: #3e4c46; color: white; border: none; padding: 15px 20px; text-align: left; border-radius: 8px; font-weight: bold; font-size: 1rem; cursor: pointer; transition: 0.2s;" onclick="window.location.href='admin-ordenes.html'">Ver pedidos</button>
+                        <button data-roles="admin vendedor" style="background: #3e4c46; color: white; border: none; padding: 15px 20px; text-align: left; border-radius: 8px; font-weight: bold; font-size: 1rem; cursor: pointer; transition: 0.2s;" onclick="abrirFormularioPromocion()">Crear promoción</button>
+                        <a href="admin-tickets.html" class="accion-rapida-soporte" data-roles="admin vendedor soporte">Atender tickets de soporte</a>
                     </div>
                 </section>
 

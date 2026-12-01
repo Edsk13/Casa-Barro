@@ -8,7 +8,6 @@
             <li><a href="index.html">Inicio</a></li>
             <li><a href="catalogo.html">Menú</a></li>
             <li><a href="promociones.html">Promociones</a></li>
-            <li id="nav-monedero" style="display: none;"><a href="monedero.html">Mi monedero</a></li>
             <li><a href="campana.html">Campaña</a></li>
             <li><a href="mercado.html">Mercado</a></li>
             <li><a id="btn-historia">Nuestra Historia</a></li>
@@ -17,11 +16,18 @@
     </nav>
     
     <div class="nav-botones" style="display: flex; gap: 10px; align-items: center;">
-        <button onclick="window.location.href='admin-productos.html'" style="background-color: #3c4a45; color: white; border: none; padding: 8px 12px; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 0.9rem; transition: opacity 0.3s;" onmouseover="this.style.opacity='0.8'" onmouseout="this.style.opacity='1'">
-            Admin
-        </button>
-
         <button class="btn-login" id="btn-login">Iniciar Sesión</button>
+
+        <!-- Menú de usuario: aparece cuando hay una sesión iniciada (lo arma js/app.js según el rol) -->
+        <div class="nav-usuario" id="nav-usuario" style="display: none;">
+            <button type="button" class="nav-usuario-boton" id="nav-usuario-boton" aria-haspopup="true" aria-expanded="false">
+                <span class="nav-avatar" id="nav-avatar">?</span>
+                <span class="nav-usuario-nombre" id="nav-usuario-nombre"></span>
+                <span class="nav-caret" aria-hidden="true">▾</span>
+            </button>
+            <div class="nav-menu" id="nav-menu" role="menu" hidden></div>
+        </div>
+
         <button class="btn-carrito-nav" id="btn-carrito-nav">
             🛒 <span class="badge-contador" id="cart-count">0</span>
         </button>

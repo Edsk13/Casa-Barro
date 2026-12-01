@@ -32,12 +32,13 @@
                             <th>Descuento</th>
                             <th>Aplica a</th>
                             <th>Validez</th>
+                            <th>Reglas de uso</th>
                             <th>Estado</th>
                             <th>Acciones</th>
                         </tr>
                     </thead>
                     <tbody id="tabla-promociones">
-                        <tr><td colspan="7" style="text-align:center; color:#777;">Cargando promociones...</td></tr>
+                        <tr><td colspan="8" style="text-align:center; color:#777;">Cargando promociones...</td></tr>
                     </tbody>
                 </table>
             </div>
@@ -133,7 +134,7 @@
             const cuerpo = document.getElementById('tabla-promociones');
 
             if (!promociones.length) {
-                cuerpo.innerHTML = '<tr><td colspan="7" style="text-align:center; color:#777;">Aún no hay promociones. Crea la primera.</td></tr>';
+                cuerpo.innerHTML = '<tr><td colspan="8" style="text-align:center; color:#777;">Aún no hay promociones. Crea la primera.</td></tr>';
                 return;
             }
 
@@ -146,6 +147,7 @@
                     <td>${esc(textoDescuento(p))}</td>
                     <td>${textoAlcance(p)}</td>
                     <td>${esc(textoValidez(p))}</td>
+                    <td style="font-size:.85rem;">${esc(p.reglas_texto || 'Sin restricciones')}</td>
                     <td><span class="badge-status ${clase}">${etiqueta}</span></td>
                     <td class="admin-actions">
                         <button onclick="abrirFormularioPromocionTienda(${p.id})">Editar</button>
@@ -167,7 +169,7 @@
 
         window.abrirFormularioPromocionTienda = function (id = null) {
             const promo = id ? promociones.find(p => p.id === id) : null;
-            const v = promo || { codigo: '', nombre: '', descripcion: '', tipo_descuento: 'porcentaje', valor: '', aplica_a: 'todo', categoria_id: '', producto_id: '', solo_registrados: false, destacada: false, fecha_inicio: '', fecha_fin: '', estado: 'activa' };
+            const v = promo || { codigo: '', nombre: '', descripcion: '', tipo_descuento: 'porcentaje', valor: '', aplica_a: 'todo', categoria_id: '', producto_id: '', solo_registrados: false, destacada: false, fecha_inicio: '', fecha_fin: '', dias_semana: [], limite_por_cliente: null, limite_periodo: null, limite_en_periodo: null, estado: 'activa' };
             const campo = 'width:100%; padding:9px; border:1px solid #ccc; border-radius:8px; font-family:inherit; box-sizing:border-box;';
             const etiqueta = 'display:block; font-size:.8rem; font-weight:bold; color:#555; margin:12px 0 4px 0; text-align:left;';
 
@@ -213,6 +215,26 @@
                             <div style="flex:1;"><label style="${etiqueta}">Fin (opcional)</label>
                                 <input id="pf-fin" type="date" style="${campo}" value="${esc(v.fecha_fin || '')}"></div>
                         </div>
+                        <label style="${etiqueta}">Días en que se puede usar (sin marcar = todos los días)</label>
+                        <div id="pf-dias" style="display:flex; gap:6px; flex-wrap:wrap;">
+                            ${[['1', 'Lun'], ['2', 'Mar'], ['3', 'Mié'], ['4', 'Jue'], ['5', 'Vie'], ['6', 'Sáb'], ['0', 'Dom']].map(([valor, texto]) =>
+                                `<label class="pf-dia"><input type="checkbox" value="${valor}" ${(v.dias_semana || []).includes(Number(valor)) ? 'checked' : ''}> ${texto}</label>`).join('')}
+                        </div>
+                        <div style="display:flex; gap:10px;">
+                            <div style="flex:1;"><label style="${etiqueta}">Usos por cliente en total</label>
+                                <input id="pf-limite-cliente" type="number" min="1" max="100" style="${campo}" placeholder="Sin límite" value="${esc(v.limite_por_cliente ?? '')}"></div>
+                            <div style="flex:1.4;"><label style="${etiqueta}">Usos por cliente en un periodo</label>
+                                <div style="display:flex; gap:6px;">
+                                    <input id="pf-limite-en-periodo" type="number" min="1" max="100" style="${campo}" placeholder="Usos" value="${esc(v.limite_en_periodo ?? '')}">
+                                    <select id="pf-limite-periodo" style="${campo}">
+                                        <option value="">sin periodo</option>
+                                        <option value="dia" ${v.limite_periodo === 'dia' ? 'selected' : ''}>por día</option>
+                                        <option value="semana" ${v.limite_periodo === 'semana' ? 'selected' : ''}>por semana</option>
+                                        <option value="mes" ${v.limite_periodo === 'mes' ? 'selected' : ''}>por mes</option>
+                                    </select>
+                                </div></div>
+                        </div>
+                        <small style="color:#777; display:block; margin-top:6px;">Ej.: lunes a jueves + "1 por semana" = se usa una vez por semana, en cualquiera de esos días. "1 en total" = cupón de un solo uso por cliente.</small>
                         <label style="display:flex; gap:8px; align-items:center; margin-top:14px; font-size:.9rem;"><input type="checkbox" id="pf-registrados" ${v.solo_registrados ? 'checked' : ''}> Solo para usuarios registrados</label>
                         <label style="display:flex; gap:8px; align-items:center; margin-top:8px; font-size:.9rem;"><input type="checkbox" id="pf-destacada" ${v.destacada ? 'checked' : ''}> Mostrar en el banner de promociones</label>
                     </div>`,
@@ -238,6 +260,10 @@
                         producto_id: alcance === 'producto' ? Number(document.getElementById('pf-producto').value) : null,
                         fecha_inicio: document.getElementById('pf-inicio').value || null,
                         fecha_fin: document.getElementById('pf-fin').value || null,
+                        dias_semana: [...document.querySelectorAll('#pf-dias input:checked')].map(casilla => Number(casilla.value)),
+                        limite_por_cliente: document.getElementById('pf-limite-cliente').value ? Number(document.getElementById('pf-limite-cliente').value) : null,
+                        limite_periodo: document.getElementById('pf-limite-periodo').value || null,
+                        limite_en_periodo: document.getElementById('pf-limite-en-periodo').value ? Number(document.getElementById('pf-limite-en-periodo').value) : null,
                         solo_registrados: document.getElementById('pf-registrados').checked,
                         destacada: document.getElementById('pf-destacada').checked
                     };
@@ -263,7 +289,7 @@
                 promociones = (await api('/promociones?todas=1')).data;
                 pintarPromociones();
             } catch (error) {
-                document.getElementById('tabla-promociones').innerHTML = `<tr><td colspan="7" style="text-align:center; color:#b7410e;">${esc(error.message)}</td></tr>`;
+                document.getElementById('tabla-promociones').innerHTML = `<tr><td colspan="8" style="text-align:center; color:#b7410e;">${esc(error.message)}</td></tr>`;
             }
         }
 
@@ -390,7 +416,7 @@
             await cargarComercial();   // también alimenta el selector de productos del formulario
             await Promise.all([cargarPromociones(), cargarImpuestos()]);
         });
-    })();
+    })()
     </script>
 </body>
 </html>
